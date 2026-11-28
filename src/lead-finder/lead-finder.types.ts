@@ -54,6 +54,10 @@ export const leadFinderConfig = () => ({
   freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 30),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
+  /** Top up a user with weaker genuine leads until they have this many open leads */
+  minLeads: Number(process.env.LEAD_FINDER_MIN_LEADS ?? 5),
+  /** Weakest relevance a top-up lead may have, so unrelated posts never fill in */
+  fillMinRelevance: Number(process.env.LEAD_FINDER_FILL_MIN_RELEVANCE ?? 20),
   redditLimit: Number(process.env.LEAD_FINDER_REDDIT_LIMIT ?? 100),
   facebookLimit: Number(process.env.LEAD_FINDER_FACEBOOK_LIMIT ?? 10),
   facebookQueries: Number(process.env.LEAD_FINDER_FACEBOOK_QUERIES ?? 2),

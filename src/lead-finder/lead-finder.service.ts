@@ -163,7 +163,7 @@ export class LeadFinderService {
   async listLeads(user: AuthUser, q: ListLeadsDto) {
     const page = q.page ?? 1
     const pageSize = q.pageSize ?? 30
-    const { staleDays } = leadFinderConfig()
+    const { staleDays, minScore, minRelevance } = leadFinderConfig()
     const staleBefore = new Date(Date.now() - staleDays * 86_400_000)
 
     const rawPost: Prisma.SocialRawPostWhereInput = {}
@@ -215,6 +215,8 @@ export class LeadFinderService {
         relevance: l.relevance,
         createdAt: l.createdAt,
         isStale: !l.rawPost.postedAt || l.rawPost.postedAt < staleBefore,
+        // Added to reach the minimum lead count, below the normal thresholds
+        lowerMatch: l.score < minScore || l.relevance < minRelevance,
         profiles: l.profiles.map((p) => p.profile),
         post: {
           platform: l.rawPost.platform,
@@ -256,25 +258,60 @@ export class LeadFinderService {
    * collapse into one lead through the (userId, dedupeKey) unique key.
    */
   private async attachPoolToUser(userId: string, profile: SearchProfile, queryKey: string): Promise<number> {
-    const { minScore, minRelevance } = leadFinderConfig()
+    const { minScore, minRelevance, minLeads, fillMinRelevance } = leadFinderConfig()
+    const select = {
+      id: true,
+      dedupeKey: true,
+      intentScore: true,
+      title: true,
+      body: true,
+      poolLinks: { where: { queryKey }, select: { relevance: true } },
+    } satisfies Prisma.SocialRawPostSelect
+    const exclusions = normalizeTerms(profile.exclusions)
+    const notExcluded = (p: { title: string | null; body: string }) =>
+      !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions)
+
     const posts = await prisma.socialRawPost.findMany({
       where: {
         poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
         classification: 'GENUINE_LEAD',
         intentScore: { gte: minScore },
       },
-      select: {
-        id: true,
-        dedupeKey: true,
-        intentScore: true,
-        title: true,
-        body: true,
-        poolLinks: { where: { queryKey }, select: { relevance: true } },
-      },
+      select,
     })
+    let added = await this.createLeads(userId, profile.id, posts.filter(notExcluded))
 
-    const exclusions = normalizeTerms(profile.exclusions)
-    const kept = posts.filter((p) => !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions))
+    // Fewer than `minLeads` open leads: top up with the best genuine leads
+    // that missed the score thresholds (shown as "lower match" in the list).
+    const open = await prisma.finderLead.count({ where: { userId, status: { not: 'DISMISSED' } } })
+    if (open < minLeads) {
+      const owned = await prisma.finderLead.findMany({ where: { userId }, select: { dedupeKey: true } })
+      const ownedKeys = new Set(owned.map((l) => l.dedupeKey))
+      const candidates = await prisma.socialRawPost.findMany({
+        where: {
+          poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
+          classification: 'GENUINE_LEAD',
+        },
+        select,
+      })
+      const fill = candidates
+        .filter((p) => !ownedKeys.has(p.dedupeKey) && notExcluded(p))
+        .sort(
+          (a, b) =>
+            (b.poolLinks[0]?.relevance ?? 0) - (a.poolLinks[0]?.relevance ?? 0) || b.intentScore - a.intentScore,
+        )
+      // Cross-posts share a dedupeKey: keep one per key so the count is right.
+      const unique = [...new Map(fill.map((p) => [p.dedupeKey, p])).values()].slice(0, minLeads - open)
+      added += await this.createLeads(userId, profile.id, unique)
+    }
+    return added
+  }
+
+  private async createLeads(
+    userId: string,
+    profileId: string,
+    kept: { id: string; dedupeKey: string; intentScore: number; poolLinks: { relevance: number }[] }[],
+  ): Promise<number> {
     if (!kept.length) return 0
 
     const created = await prisma.finderLead.createMany({
@@ -293,7 +330,7 @@ export class LeadFinderService {
       select: { id: true },
     })
     await prisma.finderLeadProfile.createMany({
-      data: leads.map((l) => ({ leadId: l.id, profileId: profile.id })),
+      data: leads.map((l) => ({ leadId: l.id, profileId })),
       skipDuplicates: true,
     })
     return created.count
