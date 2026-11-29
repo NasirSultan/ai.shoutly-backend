@@ -26,18 +26,33 @@ export function normalizeRedditItem(item: Record<string, any>): FetchedPost | nu
     : permalink
       ? `https://www.reddit.com${permalink}`
       : item.url ?? ''
+  const author: string | null = item.author && item.author !== '[deleted]' ? item.author : null
   return {
     platform: 'REDDIT',
     externalId: id,
     source: item.subreddit ?? null,
     title: item.title ?? null,
     body: item.selftext ?? '',
-    author: item.author && item.author !== '[deleted]' ? item.author : null,
+    author,
+    // Search results carry no avatar; the UI shows a Reddit-style default.
+    authorAvatar: null,
+    authorUrl: author ? `https://www.reddit.com/user/${encodeURIComponent(author)}` : null,
+    imageUrl: redditImage(item),
     url,
     postedAt: item.created_utc ? new Date(item.created_utc * 1000) : null,
     platformScore: Number(item.score ?? 0),
     commentCount: Number(item.num_comments ?? 0),
   }
+}
+
+/** The post's own image: a direct i.redd.it link, else the thumbnail. */
+function redditImage(item: Record<string, any>): string | null {
+  const direct: string = item.url_overridden_by_dest ?? item.url ?? ''
+  if (direct.startsWith('https://') && (/^https:\/\/i\.redd\.it\//.test(direct) || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(direct))) {
+    return direct
+  }
+  const thumb: string = item.thumbnail ?? ''
+  return thumb.startsWith('https://') ? thumb.replace(/&amp;/g, '&') : null
 }
 
 @Injectable()

@@ -5,7 +5,8 @@ import { FetchedPost } from '../lead-finder.types'
 /**
  * Facebook keyword-search actors and how to talk to each. Tried in order: an
  * actor that comes back empty with a quota/rate-limit status falls through.
- * Only the poster's display name is kept; profile URLs are dropped.
+ * The poster's name, photo and profile link are kept so a lead can be shown
+ * the way it looks on Facebook. Photo links expire after some days.
  */
 interface FacebookActor {
   id: string
@@ -16,6 +17,16 @@ interface FacebookActor {
 function groupFromUrl(url: string): string | null {
   const m = /facebook\.com\/groups\/([^/?#]+)/.exec(url)
   return m ? `group ${decodeURIComponent(m[1])}` : null
+}
+
+function httpsOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.startsWith('https://') ? value : null
+}
+
+function firstPhoto(attachments: unknown): string | null {
+  if (!Array.isArray(attachments)) return null
+  const photo = attachments.find((a) => a?.type === 'photo' && typeof a?.url === 'string')
+  return photo ? httpsOrNull(photo.url) : null
 }
 
 export const FACEBOOK_ACTORS: FacebookActor[] = [
@@ -33,6 +44,9 @@ export const FACEBOOK_ACTORS: FacebookActor[] = [
         title: null,
         body: item.postText,
         author: item.author?.name ?? null,
+        authorAvatar: httpsOrNull(item.author?.profilePicture),
+        authorUrl: httpsOrNull(item.author?.profileUrl ?? item.author?.url),
+        imageUrl: firstPhoto(item.attachments),
         url,
         postedAt: item.timestamp ? new Date(item.timestamp) : null, // ms
         platformScore: Number(item.reactionsCount ?? 0),
@@ -54,6 +68,9 @@ export const FACEBOOK_ACTORS: FacebookActor[] = [
         title: null,
         body: item.message,
         author: item.author?.name ?? null,
+        authorAvatar: httpsOrNull(item.author?.profile_picture_url ?? item.author?.profile_picture ?? item.author?.picture),
+        authorUrl: httpsOrNull(item.author?.url ?? item.author?.profile_url),
+        imageUrl: httpsOrNull(item.image?.uri ?? item.image ?? item.photo_url),
         url,
         postedAt: item.timestamp ? new Date(item.timestamp * 1000) : null, // seconds
         platformScore: Number(item.reactions_count ?? 0),

@@ -50,6 +50,17 @@ export class LeadFinderLimitsService {
     }
   }
 
+  /** Per-user limit on AI replies, so "Regenerate" can't be spammed. */
+  async takeReplyGeneration(userId: string): Promise<void> {
+    const { repliesPerMin } = leadFinderConfig()
+    const key = `lf:rl:reply:${userId}:${Math.floor(Date.now() / 60_000)}`
+    const count = Number(await this.client.sendCommand(['INCR', key]))
+    if (count === 1) await this.client.sendCommand(['EXPIRE', key, '60'])
+    if (count > repliesPerMin) {
+      throw new HttpException('Please wait a moment before writing another reply.', HttpStatus.TOO_MANY_REQUESTS)
+    }
+  }
+
   /**
    * Global sliding-window cap on Apify runs per platform (one hour), plus a
    * daily usage row in Postgres for cost tracking.
