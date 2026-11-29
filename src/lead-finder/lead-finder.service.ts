@@ -217,13 +217,20 @@ export class LeadFinderService {
         isStale: !l.rawPost.postedAt || l.rawPost.postedAt < staleBefore,
         // Added to reach the minimum lead count, below the normal thresholds
         lowerMatch: l.score < minScore || l.relevance < minRelevance,
+        reply: l.reply,
+        replyGeneratedAt: l.replyGeneratedAt,
         profiles: l.profiles.map((p) => p.profile),
         post: {
           platform: l.rawPost.platform,
           source: l.rawPost.source,
           title: l.rawPost.title,
           snippet: snippet(l.rawPost.body),
+          // Full text for the "See more" view, capped so one long post can't bloat the page
+          body: l.rawPost.body.slice(0, 5000),
           author: l.rawPost.author,
+          authorAvatar: l.rawPost.authorAvatar,
+          authorUrl: l.rawPost.authorUrl,
+          imageUrl: l.rawPost.imageUrl,
           url: l.rawPost.url,
           postedAt: l.rawPost.postedAt,
           platformScore: l.rawPost.platformScore,

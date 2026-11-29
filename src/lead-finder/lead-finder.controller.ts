@@ -4,11 +4,16 @@ import { LeadFinderService } from './lead-finder.service'
 import { FetchLeadsDto } from './dto/fetch-leads.dto'
 import { ListLeadsDto } from './dto/list-leads.dto'
 import { UpdateLeadDto } from './dto/update-lead.dto'
+import { GenerateReplyDto } from './dto/generate-reply.dto'
+import { LeadReplyService } from './lead-reply.service'
 
 @Controller('lead-finder')
 @UseGuards(AuthGuard)
 export class LeadFinderController {
-  constructor(private readonly leadFinderService: LeadFinderService) {}
+  constructor(
+    private readonly leadFinderService: LeadFinderService,
+    private readonly leadReplyService: LeadReplyService,
+  ) {}
 
   // "Get leads" for one search profile. Cache hit: ready now. Miss: returns job ids to poll.
   @Post('fetch')
@@ -29,5 +34,12 @@ export class LeadFinderController {
   @Patch('leads/:id')
   update(@Req() req, @Param('id') id: string, @Body(new ValidationPipe({ whitelist: true })) dto: UpdateLeadDto) {
     return this.leadFinderService.updateLead(req.user, id, dto)
+  }
+
+  // AI reply written as the user's business. Saved on the lead: asking again
+  // returns the saved one unless `regenerate` is true.
+  @Post('leads/:id/reply')
+  reply(@Req() req, @Param('id') id: string, @Body(new ValidationPipe({ whitelist: true })) dto: GenerateReplyDto) {
+    return this.leadReplyService.getOrCreateReply(req.user, id, dto.regenerate ?? false)
   }
 }

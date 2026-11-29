@@ -10,6 +10,7 @@ import { LeadFinderController } from './lead-finder.controller'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderRetentionService } from './lead-finder-retention.service'
 import { LeadFinderService } from './lead-finder.service'
+import { LeadReplyService } from './lead-reply.service'
 import { FacebookSource } from './sources/facebook.source'
 import { RedditSource } from './sources/reddit.source'
 
@@ -24,6 +25,7 @@ import { RedditSource } from './sources/reddit.source'
     LeadFetchQueue,
     LeadFetchWorker,
     LeadClassifierService,
+    LeadReplyService,
     LeadFinderRetentionService,
     RedditSource,
     FacebookSource,

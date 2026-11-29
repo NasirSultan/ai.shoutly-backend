@@ -121,6 +121,21 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           where: { id: { in: existing.map((p) => p.id) } },
           data: { lastSeenAt: now },
         })
+        // Platform photo links expire, so a re-fetch stores the latest ones.
+        // Only the poster/image links are refreshed; the post content stays as first stored.
+        const byExternalId = new Map(fetched.map((p) => [p.externalId, p]))
+        for (const post of existing) {
+          const latest = byExternalId.get(post.externalId)
+          if (!latest || (!latest.authorAvatar && !latest.authorUrl && !latest.imageUrl)) continue
+          await tx.socialRawPost.update({
+            where: { id: post.id },
+            data: {
+              ...(latest.authorAvatar ? { authorAvatar: latest.authorAvatar } : {}),
+              ...(latest.authorUrl ? { authorUrl: latest.authorUrl } : {}),
+              ...(latest.imageUrl ? { imageUrl: latest.imageUrl } : {}),
+            },
+          })
+        }
       }
       if (rows.length) await tx.socialRawPost.createMany({ data: rows, skipDuplicates: true })
 

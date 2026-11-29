@@ -983,7 +983,8 @@ model SearchProfile {
 }
 
 /// A public post, stored once no matter how many users or searches find it.
-/// Content is written once and never overwritten; a re-fetch only bumps lastSeenAt.
+/// Content is written once and never overwritten; a re-fetch only bumps lastSeenAt
+/// and refreshes the poster/image links (platform photo links expire).
 model SocialRawPost {
   id              String             @id @default(uuid())
   platform        LeadPlatform
@@ -993,8 +994,16 @@ model SocialRawPost {
   source          String?
   title           String?
   body            String
-  /// Display name of the poster only. Profiles are never looked up or stored.
+  /// Display name of the poster
   author          String?
+  /// Poster's profile photo as the platform returned it (Facebook only: Reddit
+  /// search results carry no avatar). Platform image links expire, so the UI
+  /// falls back to initials; a re-fetch refreshes it.
+  authorAvatar    String?
+  /// Link to the poster's public profile on the platform
+  authorUrl       String?
+  /// First image attached to the post, if any
+  imageUrl        String?
   url             String
   postedAt        DateTime?
   platformScore   Int                @default(0)
@@ -1060,6 +1069,9 @@ model FinderLead {
   relevance Int              @default(0)
   /// "Not a real lead" feedback
   notALead  Boolean          @default(false)
+  /// AI-written reply for the user to copy, made only when they ask for it
+  reply            String?
+  replyGeneratedAt DateTime?
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
 

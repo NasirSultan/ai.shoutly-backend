@@ -8,6 +8,12 @@ export interface FetchedPost {
   title: string | null
   body: string
   author: string | null
+  /** Poster's profile photo, when the platform returns one */
+  authorAvatar: string | null
+  /** Poster's public profile page */
+  authorUrl: string | null
+  /** First image attached to the post */
+  imageUrl: string | null
   url: string
   postedAt: Date | null
   platformScore: number
@@ -63,6 +69,8 @@ export const leadFinderConfig = () => ({
   facebookQueries: Number(process.env.LEAD_FINDER_FACEBOOK_QUERIES ?? 2),
   userFetchesPerMin: Number(process.env.LEAD_FINDER_USER_FETCHES_PER_MIN ?? 4),
   apifyCallsPerHour: Number(process.env.LEAD_FINDER_APIFY_CALLS_PER_HOUR ?? 30),
+  /** AI replies one user may ask for per minute (each one is an AI call) */
+  repliesPerMin: Number(process.env.LEAD_FINDER_REPLIES_PER_MIN ?? 6),
   /** Leads whose post is older than this are marked stale in the UI */
   staleDays: 7,
   retentionDays: 90,
