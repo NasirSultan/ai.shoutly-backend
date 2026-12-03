@@ -47,11 +47,11 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   async process(job: Job<LeadFetchJobData, LeadFetchJobResult>): Promise<LeadFetchJobResult> {
-    const { queryKey, platform, keywords, subreddits, topicKeywords, industry, lockToken } = job.data
+    const { queryKey, platform, keywords, subreddits, topicKeywords, lockToken } = job.data
     try {
       const fetched = dedupeById(await this.search(platform, keywords, subreddits))
       const topic = topicKeywords?.length ? topicKeywords : keywords
-      return await this.store(queryKey, platform, topic, industry ?? null, fetched)
+      return await this.store(queryKey, platform, topic, fetched)
     } finally {
       await this.limits.releaseFetchLock(queryKey, lockToken)
     }
@@ -75,7 +75,6 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     queryKey: string,
     platform: LeadFetchJobData['platform'],
     topicKeywords: string[],
-    industry: string | null,
     fetched: FetchedPost[],
   ): Promise<LeadFetchJobResult> {
     const externalIds = fetched.map((p) => p.externalId)
@@ -92,7 +91,7 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     // Posts stored by another query keep their classification but still need a
     // relevance score for this query's topic.
     const toAnalyse = fetched.filter((p) => !linkedToQuery.has(p.externalId))
-    const analysed = toAnalyse.length ? await this.classifier.classify(toAnalyse, topicKeywords, industry) : new Map<string, PostAnalysis>()
+    const analysed = toAnalyse.length ? await this.classifier.classify(toAnalyse, topicKeywords) : new Map<string, PostAnalysis>()
     const now = new Date()
 
     const rows: Prisma.SocialRawPostCreateManyInput[] = fresh

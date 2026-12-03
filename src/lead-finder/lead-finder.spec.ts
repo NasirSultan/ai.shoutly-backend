@@ -17,13 +17,13 @@ describe('query keys', () => {
     expect(buildQueryKey('FACEBOOK', ['x'], [])).not.toBe(buildQueryKey('REDDIT', ['x'], []))
   })
 
-  it('keeps old keys when there is no topic, and splits keys by topic and industry', () => {
+  it('keeps old keys when there is no topic, and splits keys by topic', () => {
     const plain = buildQueryKey('REDDIT', ['x'], [])
-    expect(buildQueryKey('REDDIT', ['x'], [], { keywords: [], industry: null })).toBe(plain)
-    const gym = buildQueryKey('REDDIT', ['x'], [], { keywords: ['personal training'], industry: 'Fitness' })
+    expect(buildQueryKey('REDDIT', ['x'], [], [])).toBe(plain)
+    const gym = buildQueryKey('REDDIT', ['x'], [], ['personal training'])
     expect(gym).not.toBe(plain)
-    expect(buildQueryKey('REDDIT', ['x'], [], { keywords: ['Personal  Training'], industry: 'fitness' })).toBe(gym)
-    expect(buildQueryKey('REDDIT', ['x'], [], { keywords: ['personal training'], industry: 'Education' })).not.toBe(gym)
+    expect(buildQueryKey('REDDIT', ['x'], [], ['Personal  Training'])).toBe(gym)
+    expect(buildQueryKey('REDDIT', ['x'], [], ['staff training'])).not.toBe(gym)
   })
 
   it('round-trips the query key through the job id', () => {
@@ -114,7 +114,7 @@ describe('lead replies', () => {
     body: 'Looking for someone to build a simple site',
     author: 'baker1',
     need: 'bakery website',
-    business: { name: 'Pixel Co', website: 'https://pixel.co', summary: 'We build small business websites', offers: ['web design'], industry: 'IT' },
+    business: { name: 'Pixel Co', website: 'https://pixel.co', summary: 'We build small business websites', offers: ['web design'] },
   }
 
   it('leaves the website out on Reddit and keeps it on Facebook', () => {

@@ -42,8 +42,6 @@ export interface LeadFetchJobData {
   subreddits: string[]
   /** What the seller offers, to score relevance against. Defaults to `keywords`. */
   topicKeywords?: string[]
-  /** The seller's industry, as context for scoring */
-  industry?: string | null
   lockToken: string
 }
 
