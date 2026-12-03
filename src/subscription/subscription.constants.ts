@@ -15,18 +15,19 @@ export enum Currency {
 }
 
 // Amount charged per billing cycle (monthly = charged every month, yearly = charged once for the year).
-// Yearly is monthly x 12 with 20% off, matching the pricing page.
+// The website sells in USD: yearly is monthly x 12 with 10% off, matching the pricing page.
+// INR holds the old prices (yearly 20% off).
 export const PlanPrices: Record<Plan, Record<Currency, Record<Billing, number>>> = {
   [Plan.STARTER]: {
     [Currency.INR]: { [Billing.MONTHLY]: 2500, [Billing.YEARLY]: 24000 },
-    [Currency.USD]: { [Billing.MONTHLY]: 29, [Billing.YEARLY]: 278 },
+    [Currency.USD]: { [Billing.MONTHLY]: 107, [Billing.YEARLY]: 1156 },
   },
   [Plan.BUSINESS]: {
     [Currency.INR]: { [Billing.MONTHLY]: 6500, [Billing.YEARLY]: 62400 },
-    [Currency.USD]: { [Billing.MONTHLY]: 79, [Billing.YEARLY]: 758 },
+    [Currency.USD]: { [Billing.MONTHLY]: 107, [Billing.YEARLY]: 1156 },
   },
   [Plan.AUTOPILOT]: {
     [Currency.INR]: { [Billing.MONTHLY]: 10000, [Billing.YEARLY]: 96000 },
-    [Currency.USD]: { [Billing.MONTHLY]: 119, [Billing.YEARLY]: 1142 },
+    [Currency.USD]: { [Billing.MONTHLY]: 193, [Billing.YEARLY]: 2084 },
   },
 };
