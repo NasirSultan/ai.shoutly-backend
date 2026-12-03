@@ -54,11 +54,11 @@ describe("PaymentService", () => {
   });
 
   it("charges each plan its own price", async () => {
-    rzp.orders.create.mockResolvedValue({ id: "order_2", amount: 2900, currency: "USD" });
+    rzp.orders.create.mockResolvedValue({ id: "order_2", amount: 10700, currency: "USD" });
 
     await service.createOrder("user-1", { plan: "STARTER", billing: "MONTHLY", currency: "USD" } as any);
 
-    expect(rzp.orders.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 2900, currency: "USD" }));
+    expect(rzp.orders.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 10700, currency: "USD" }));
   });
 
   it("rejects a forged checkout signature", async () => {

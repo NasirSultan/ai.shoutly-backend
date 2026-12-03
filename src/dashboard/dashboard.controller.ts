@@ -1,15 +1,26 @@
 import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common'
 import { DashboardService } from './dashboard.service'
+import { DashboardLeadsService } from './dashboard-leads.service'
 import { AuthGuard } from '../common/guards/auth.guard'
 
 @Controller('dashboard')
 export class DashboardController {
-  constructor(private readonly dashboardService: DashboardService) {}
+  constructor(
+    private readonly dashboardService: DashboardService,
+    private readonly dashboardLeadsService: DashboardLeadsService
+  ) {}
 
   @UseGuards(AuthGuard)
   @Get()
   async getOverview(@Req() req) {
     return this.dashboardService.getOverview(req.user.id)
+  }
+
+  // Lead Finder section: counts, this week's chart, search state, top leads.
+  @UseGuards(AuthGuard)
+  @Get('leads')
+  async getLeads(@Req() req) {
+    return this.dashboardLeadsService.getLeads(req.user)
   }
 
   // Summary + current week + current month.
