@@ -4,16 +4,12 @@ import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { readDailySearch } from '../lead-finder/daily-search'
 import { hasLeadFinderAccess, LEAD_FINDER_UPGRADE_MESSAGE, LeadFinderUser } from '../lead-finder/lead-finder-access'
-import { leadFinderConfig } from '../lead-finder/lead-finder.types'
 
 const DAY_MS = 24 * 3600 * 1000
 // A NEW lead with at least this score counts as hot.
 const HOT_SCORE = 80
-const TOP_LEADS = 5
-const SNIPPET_CHARS = 320
 
 const ts = (d: Date) => Prisma.sql`${d.toISOString()}::timestamp`
-const iso = (column: string) => Prisma.raw(`to_char(${column}, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`)
 const dayKey = (d: Date) => d.toISOString().slice(0, 10)
 
 /** Monday 00:00 UTC of the week `now` is in. */
@@ -55,8 +51,6 @@ export class DashboardLeadsService {
     const weekStart = weekStartUtc(now)
     const weekEnd = new Date(weekStart.getTime() + 7 * DAY_MS)
     const lastWeekStart = new Date(weekStart.getTime() - 7 * DAY_MS)
-    const { minScore, minRelevance, staleDays } = leadFinderConfig()
-    const staleBefore = now.getTime() - staleDays * DAY_MS
 
     const [allowed, daily, [{ data }]] = await Promise.all([
       hasLeadFinderAccess(user),
@@ -95,22 +89,6 @@ export class DashboardLeadsService {
               WHERE "userId" = ${user.id} AND "createdAt" >= ${ts(weekStart)} AND "createdAt" < ${ts(weekEnd)}
               GROUP BY 1
             ) d
-          ),
-          'topLeads', (
-            SELECT coalesce(json_agg(t), '[]'::json) FROM (
-              SELECT l.id, l.status::text AS status, l.score, l.relevance,
-                     coalesce(l.reply, '') <> '' AS "hasReply",
-                     ${iso('l."createdAt"')} AS "createdAt",
-                     p.platform::text AS platform, p.source, p.title,
-                     left(p.body, 1000) AS body, p.need, p.author,
-                     p."authorAvatar", p.url, p.sentiment::text AS sentiment,
-                     ${iso('p."postedAt"')} AS "postedAt"
-              FROM "lead_finder_leads" l
-              JOIN "lead_finder_raw_posts" p ON p.id = l."rawPostId"
-              WHERE l."userId" = ${user.id} AND l.status = 'NEW'
-              ORDER BY l.score DESC, l.relevance DESC, l."createdAt" DESC
-              LIMIT ${TOP_LEADS}
-            ) t
           )
         ) AS data
       `,
@@ -149,33 +127,6 @@ export class DashboardLeadsService {
           return { date, leads: perDay.get(date) ?? 0 }
         }),
       },
-      topLeads: data.topLeads.map((l: any) => ({
-        id: l.id,
-        status: l.status,
-        score: l.score,
-        relevance: l.relevance,
-        lowerMatch: l.score < minScore || l.relevance < minRelevance,
-        isStale: !l.postedAt || new Date(l.postedAt).getTime() < staleBefore,
-        hasReply: l.hasReply,
-        createdAt: l.createdAt,
-        post: {
-          platform: l.platform,
-          source: l.source,
-          title: l.title,
-          snippet: snippet(l.body),
-          need: l.need,
-          author: l.author,
-          authorAvatar: l.authorAvatar,
-          url: l.url,
-          sentiment: l.sentiment,
-          postedAt: l.postedAt,
-        },
-      })),
     }
   }
-}
-
-function snippet(body: string) {
-  const clean = body.replace(/\s+/g, ' ').trim()
-  return clean.length > SNIPPET_CHARS ? `${clean.slice(0, SNIPPET_CHARS).trimEnd()}…` : clean
 }
