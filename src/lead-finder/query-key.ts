@@ -18,7 +18,7 @@ export function buildQueryKey(
   platform: LeadPlatform,
   keywords: string[],
   subreddits: string[],
-  topic?: { keywords: string[]; industry: string | null },
+  topicKeywords: string[] = [],
 ): string {
   const scope: Record<string, unknown> = {
     platform,
@@ -27,10 +27,7 @@ export function buildQueryKey(
   }
   // Relevance is scored against the topic, so a different topic is a different
   // cache entry. Left out when there is none, so older keys stay the same.
-  if (topic?.keywords.length) {
-    scope.topic = normalizeTerms(topic.keywords)
-    scope.industry = topic.industry?.trim().toLowerCase() || null
-  }
+  if (topicKeywords.length) scope.topic = normalizeTerms(topicKeywords)
   const hash = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0, 32)
   return `${platform.toLowerCase()}_${hash}`
 }

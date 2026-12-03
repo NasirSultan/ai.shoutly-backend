@@ -63,7 +63,6 @@ interface ReplyContext {
     website: string | null
     summary: string | null
     offers: string[]
-    industry: string | null
   }
 }
 
@@ -71,7 +70,6 @@ export function buildReplyMessage(c: ReplyContext): string {
   const b = c.business
   const businessLines = [
     b.name ? `Name: ${b.name}` : null,
-    b.industry ? `Industry: ${b.industry}` : null,
     b.summary ? `What it does: ${b.summary}` : null,
     b.offers.length ? `Services: ${b.offers.join('; ')}` : null,
     b.website && c.platform !== 'REDDIT' ? `Website: ${b.website}` : null,
@@ -146,7 +144,6 @@ export class LeadReplyService {
         website: owner?.website?.trim() || null,
         summary: profile?.summary ?? null,
         offers: profile?.topicKeywords?.length ? profile.topicKeywords : (profile?.keywords ?? []),
-        industry: profile?.industry ?? null,
       },
     })
 
