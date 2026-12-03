@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { readDailySearch } from '../lead-finder/daily-search'
-import { hasLeadFinderAccess, LeadFinderUser } from '../lead-finder/lead-finder-access'
+import { hasLeadFinderAccess, LEAD_FINDER_UPGRADE_MESSAGE, LeadFinderUser } from '../lead-finder/lead-finder-access'
 import { leadFinderConfig } from '../lead-finder/lead-finder.types'
 
 const DAY_MS = 24 * 3600 * 1000
@@ -123,7 +123,7 @@ export class DashboardLeadsService {
       // Saved leads stay visible when a plan ends; only searching is locked.
       access: {
         allowed,
-        message: allowed ? null : 'Lead Finder is available on paid plans. Upgrade to find leads.',
+        message: allowed ? null : LEAD_FINDER_UPGRADE_MESSAGE,
       },
       search: buildSearchState(allowed, data.profileId, daily, now),
       totals: {

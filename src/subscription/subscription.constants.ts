@@ -16,7 +16,7 @@ export enum Currency {
 
 // Amount charged per billing cycle (monthly = charged every month, yearly = charged once for the year).
 // The website sells in USD: yearly is monthly x 12 with 10% off, matching the pricing page.
-// INR holds the old prices (yearly 20% off).
+// INR holds the old prices and is no longer sold: CreateSubscriptionDto only accepts USD.
 export const PlanPrices: Record<Plan, Record<Currency, Record<Billing, number>>> = {
   [Plan.STARTER]: {
     [Currency.INR]: { [Billing.MONTHLY]: 2500, [Billing.YEARLY]: 24000 },
