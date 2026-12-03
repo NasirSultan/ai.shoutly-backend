@@ -16,7 +16,7 @@ export class DashboardController {
     return this.dashboardService.getOverview(req.user.id)
   }
 
-  // Lead Finder section: counts, this week's chart, search state, top leads.
+  // Lead Finder section: counts, this week's chart, search state.
   @UseGuards(AuthGuard)
   @Get('leads')
   async getLeads(@Req() req) {
