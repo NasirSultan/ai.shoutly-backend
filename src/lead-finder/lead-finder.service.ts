@@ -138,7 +138,7 @@ export class LeadFinderService {
           searchedAt: await recordDailySearch(this.redis, user.id),
         }
       }
-      if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Fetch not found' }
+      if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Search failed. Please try again in a moment.' }
     }
 
     if (state === 'failed') {
@@ -151,7 +151,8 @@ export class LeadFinderService {
         jobId,
         platform,
         state: 'failed' as const,
-        error: job?.failedReason ?? 'Fetch failed',
+        // The real reason is in the worker's log; users get a plain message.
+        error: 'Search failed. Please try again in a moment.',
         outdated: true,
       }
     }
