@@ -1,0 +1,64 @@
+const db: any = {
+  finderLead: { count: jest.fn(), findMany: jest.fn(), createMany: jest.fn() },
+  finderLeadProfile: { createMany: jest.fn() },
+  socialRawPost: { findMany: jest.fn() },
+  leadTeamPick: { findMany: jest.fn() },
+}
+jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
+
+import { LeadFinderService, matchesTopic } from './lead-finder.service'
+
+const profile: any = { id: 'p1', keywords: ['pmp exam prep'], topicKeywords: ['pmp exam prep'], exclusions: [] }
+const post = (n: number, relevance: number) => ({
+  id: `r${n}`, dedupeKey: `k${n}`, intentScore: 60, title: null, body: 'x', poolLinks: [{ relevance }],
+})
+
+describe('lead limit and team picks', () => {
+  let leads: string[]
+  const service: any = new LeadFinderService({} as any, {} as any, {} as any)
+  const attach = (role?: string) => service.attachPoolToUser({ id: 'u1', role }, profile, 'q')
+
+  beforeEach(() => {
+    leads = []
+    db.finderLead.count.mockImplementation(async () => leads.length)
+    db.finderLead.findMany.mockImplementation(async () => leads.map((k) => ({ dedupeKey: k, id: k })))
+    db.finderLead.createMany.mockImplementation(async ({ data }: any) => {
+      const fresh = data.filter((d: any) => !leads.includes(d.dedupeKey))
+      leads.push(...fresh.map((d: any) => d.dedupeKey))
+      return { count: fresh.length }
+    })
+    db.leadTeamPick.findMany.mockResolvedValue([])
+    db.socialRawPost.findMany.mockResolvedValue(Array.from({ length: 15 }, (_, i) => post(i, 60 + i)))
+  })
+
+  it('adds at most 10, best first, and nothing more from the second platform', async () => {
+    expect(await attach()).toBe(10)
+    expect(leads[0]).toBe('k14')
+    expect(leads).not.toContain('k4')
+    expect(await attach()).toBe(0)
+  })
+
+  it('does not limit admins', async () => {
+    expect(await attach('SUPERADMIN')).toBe(15)
+  })
+
+  it('adds related team picks first, inside the 10, and not twice', async () => {
+    db.leadTeamPick.findMany.mockResolvedValue([100, 101, 102, 103, 104].map((n) => ({ topics: ['pmp'], rawPost: post(n, 20) })))
+    expect(await attach()).toBe(10)
+    expect(leads.slice(0, 5)).toEqual(['k100', 'k101', 'k102', 'k103', 'k104'])
+    expect(await attach()).toBe(0)
+    expect(leads).toHaveLength(10)
+  })
+
+  it('skips team picks when the search is about something else', async () => {
+    db.leadTeamPick.findMany.mockResolvedValue([{ topics: ['aws'], rawPost: post(100, 20) }])
+    await attach()
+    expect(leads).not.toContain('k100')
+  })
+
+  it('matches whole words only', () => {
+    expect(matchesTopic(['pmp'], ['best PMP course'])).toBe(true)
+    expect(matchesTopic(['pmp'], ['pmpx course'])).toBe(false)
+    expect(matchesTopic([''], ['pmp'])).toBe(false)
+  })
+})

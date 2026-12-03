@@ -40,6 +40,7 @@ model User {
   // Lead Finder: the user's saved searches and the leads found for them.
   searchProfiles   SearchProfile[]
   finderLeads      FinderLead[]
+  leadTeamPicks    LeadTeamPick[]
   primaryColor     String?
   badgeStyle       String?
   textColor        String?
@@ -1021,6 +1022,7 @@ model SocialRawPost {
 
   poolLinks LeadPoolPost[]
   leads     FinderLead[]
+  teamPicks LeadTeamPick[]
 
   @@unique([platform, externalId])
   @@index([fetchedAt])
@@ -1080,6 +1082,21 @@ model FinderLead {
   @@unique([userId, dedupeKey])
   @@index([userId, status, createdAt])
   @@map("lead_finder_leads")
+}
+
+/// A post our team picked for one customer. Shown as "Picked by our team" when
+/// the AI didn't accept it as a lead itself.
+model LeadTeamPick {
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rawPostId String
+  rawPost   SocialRawPost @relation(fields: [rawPostId], references: [id], onDelete: Cascade)
+  /// Added only to searches whose keywords contain one of these words
+  topics    String[]      @default([])
+  createdAt DateTime      @default(now())
+
+  @@id([userId, rawPostId])
+  @@map("lead_finder_team_picks")
 }
 
 /// Which of the user's search profiles matched a lead.
