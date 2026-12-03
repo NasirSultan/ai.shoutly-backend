@@ -55,7 +55,8 @@ export interface LeadFetchJobResult {
 }
 
 export const leadFinderConfig = () => ({
-  freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 30),
+  /** Same search again within this time (12 hours) reuses saved posts, no Apify call */
+  freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 720),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
   /** Top up a user with weaker genuine leads until they have this many open leads */
