@@ -7,7 +7,7 @@ import { LeadFetchQueue } from './lead-fetch.queue'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
-import { buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 
@@ -44,9 +44,11 @@ export class LeadFinderService {
     const profile = await this.getOwnedProfile(user.id, profileId)
     const isAdmin = user.role === 'SUPERADMIN'
     // An earlier search that finished after the page was closed still counts.
-    await this.settlePendingSearch(user.id)
+    const settled = await this.settlePendingSearch(user.id)
     const daily = await readDailySearch(this.redis, user.id, isAdmin)
     if (daily.searchesLeftToday === 0) {
+      // The page may have been closed before the search was shown: save its leads now.
+      if (settled) await this.attachSavedPools(user.id, profile)
       throw new HttpException(
         "You've already searched for leads today. Your leads are saved below; the next search is available tomorrow.",
         HttpStatus.TOO_MANY_REQUESTS,
@@ -64,7 +66,6 @@ export class LeadFinderService {
       const lastFetchedAt = pool?.fetchedAt.toISOString() ?? null
 
       if (pool && pool.fetchedAt > freshSince) {
-        await this.attachPoolToUser(user.id, profile, queryKey)
         platforms.push({ platform, status: 'ready', jobId: null, lastFetchedAt })
         continue
       }
@@ -97,6 +98,23 @@ export class LeadFinderService {
       }
     }
 
+    // Everything is saved already: show it after a short wait, polled like a
+    // real fetch. With a real fetch running too, saved leads are attached now.
+    const { cachedWaitMinSeconds: minWait, cachedWaitMaxSeconds: maxWait } = leadFinderConfig()
+    const allCached = platforms.length > 0 && platforms.every((p) => p.status === 'ready')
+    const waitMs = Math.round((minWait + Math.random() * Math.max(maxWait - minWait, 0)) * 1000)
+    if (allCached && waitMs > 0) {
+      const readyAt = Date.now() + waitMs
+      for (const p of platforms) {
+        p.status = 'pending'
+        p.jobId = buildCachedJobId(this.queryKeyFor(profile, p.platform), readyAt)
+      }
+    } else {
+      for (const p of platforms) {
+        if (p.status === 'ready') await this.attachPoolToUser(user.id, profile, this.queryKeyFor(profile, p.platform))
+      }
+    }
+
     const ready = platforms.every((p) => p.status === 'ready')
     // Fresh cached results are a successful search too. A pending one counts
     // when its job completes (getFetchStatus); a failed one never counts.
@@ -120,7 +138,11 @@ export class LeadFinderService {
     const platform = profile.platforms.find((p) => this.queryKeyFor(profile, p) === queryKey)
     if (!platform) throw new NotFoundException('This fetch does not belong to the profile')
 
-    const job = await this.queue.getJob(jobId)
+    const readyAt = cachedReadyAt(jobId)
+    if (readyAt !== null && Date.now() < readyAt) return { jobId, platform, state: 'running' as const }
+
+    // A saved-posts search has no queue job: it continues as 'missing' and reads the pool.
+    const job = readyAt === null ? await this.queue.getJob(jobId) : undefined
     const state = job ? await job.getState() : 'missing'
 
     if (state === 'completed' || state === 'missing') {
@@ -348,15 +370,24 @@ export class LeadFinderService {
    * completed, today's search is used (dated when it finished). Failed or
    * lost jobs don't count.
    */
-  private async settlePendingSearch(userId: string) {
+  private async settlePendingSearch(userId: string): Promise<boolean> {
     const pending = await takePendingSearch(this.redis, userId)
-    if (!pending) return
+    if (!pending) return false
     for (const jobId of pending.jobIds) {
+      const readyAt = cachedReadyAt(jobId)
+      if (readyAt !== null) {
+        if (Date.now() < readyAt) {
+          await setPendingSearch(this.redis, userId, pending.jobIds)
+          return false
+        }
+        await recordDailySearch(this.redis, userId, new Date(readyAt))
+        return true
+      }
       const job = await this.queue.getJob(jobId)
       const state = job ? await job.getState() : 'missing'
       if (state === 'completed') {
         await recordDailySearch(this.redis, userId, new Date(job?.finishedOn ?? Date.now()))
-        return
+        return true
       }
       if (state === 'missing') {
         // Completed jobs are removed after an hour: a pool written since the
@@ -364,14 +395,22 @@ export class LeadFinderService {
         const pool = await prisma.leadPool.findUnique({ where: { queryKey: queryKeyFromJobId(jobId) } })
         if (pool && pool.fetchedAt.getTime() >= new Date(pending.startedAt).getTime() - leadFinderConfig().freshMinutes * 60_000) {
           await recordDailySearch(this.redis, userId, pool.fetchedAt)
-          return
+          return true
         }
       }
       if (state !== 'failed' && state !== 'missing') {
         // Still running: keep waiting for it.
         await setPendingSearch(this.redis, userId, pending.jobIds)
-        return
+        return false
       }
+    }
+    return false
+  }
+
+  /** Turns whatever is saved for the profile's searches into the user's leads. */
+  private async attachSavedPools(userId: string, profile: SearchProfile) {
+    for (const platform of profile.platforms) {
+      await this.attachPoolToUser(userId, profile, this.queryKeyFor(profile, platform))
     }
   }
 

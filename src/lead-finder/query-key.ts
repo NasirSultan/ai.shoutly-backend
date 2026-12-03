@@ -38,6 +38,20 @@ export function buildFetchJobId(queryKey: string, freshMinutes: number, now = Da
   return `${queryKey}-${bucket}`
 }
 
+/**
+ * Job id for a search answered from saved posts: no queue job behind it, only
+ * the time its results may be shown. Polled like a real fetch.
+ */
+export function buildCachedJobId(queryKey: string, readyAt: number): string {
+  return `${queryKey}-c${readyAt}`
+}
+
+/** When a saved-posts search is ready (ms), or null for a real fetch job. */
+export function cachedReadyAt(jobId: string): number | null {
+  const m = /-c(\d{13})$/.exec(jobId)
+  return m ? Number(m[1]) : null
+}
+
 export function queryKeyFromJobId(jobId: string): string {
   return jobId.split('-')[0]
 }

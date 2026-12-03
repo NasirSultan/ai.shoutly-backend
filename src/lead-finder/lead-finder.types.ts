@@ -57,6 +57,9 @@ export interface LeadFetchJobResult {
 export const leadFinderConfig = () => ({
   /** Same search again within this time (12 hours) reuses saved posts, no Apify call */
   freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 720),
+  /** A search answered from saved posts takes this long (random between the two), like a real one */
+  cachedWaitMinSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MIN_SECONDS ?? 20),
+  cachedWaitMaxSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MAX_SECONDS ?? 30),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
   /** Top up a user with weaker genuine leads until they have this many open leads */
