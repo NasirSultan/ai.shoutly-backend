@@ -40,6 +40,7 @@ model User {
   // Lead Finder: the user's saved searches and the leads found for them.
   searchProfiles   SearchProfile[]
   finderLeads      FinderLead[]
+  leadTeamPicks    LeadTeamPick[]
   primaryColor     String?
   badgeStyle       String?
   textColor        String?
@@ -983,14 +984,14 @@ model SearchProfile {
   exclusions String[]
   platforms  LeadPlatform[]
   active     Boolean        @default(true)
-  /// Built by Lead Finder from the user's industry and Website Analysis
+  /// Built by Lead Finder from the user's Website Analysis summary and
   /// keywords (one per user), not filled in by hand. See syncAutoProfile.
   auto          Boolean     @default(false)
   /// The user's own Website Analysis keywords: what they sell. Posts are
   /// scored against these; `keywords` (what is searched) adds buyer phrases.
   topicKeywords String[]    @default([])
-  /// "Industry › Sub-industry" from the dashboard settings, for scoring context
-  industry      String?
+  /// Only posts whose author directly asks for the thing (directRequest)
+  strict     Boolean        @default(false)
   /// Business location, set by the user on the Lead Finder page. Not touched
   /// when the automatic profile is rebuilt from Website Analysis.
   country       String?
@@ -1052,11 +1053,14 @@ model SocialRawPost {
   placeCity       String?
   placeState      String?
   placeCountry    String?
+  /// Author says they want to get, join, buy or hire it (null: not checked yet)
+  directRequest   Boolean?
   fetchedAt       DateTime           @default(now())
   lastSeenAt      DateTime           @default(now())
 
   poolLinks LeadPoolPost[]
   leads     FinderLead[]
+  teamPicks LeadTeamPick[]
 
   @@unique([platform, externalId])
   @@index([fetchedAt])
@@ -1120,6 +1124,21 @@ model FinderLead {
   @@index([userId, status, createdAt])
   @@index([userId, locationMatch])
   @@map("lead_finder_leads")
+}
+
+/// A post our team picked for one customer. Shown as "Picked by our team" when
+/// the AI didn't accept it as a lead itself.
+model LeadTeamPick {
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rawPostId String
+  rawPost   SocialRawPost @relation(fields: [rawPostId], references: [id], onDelete: Cascade)
+  /// Added only to searches whose keywords contain one of these words
+  topics    String[]      @default([])
+  createdAt DateTime      @default(now())
+
+  @@id([userId, rawPostId])
+  @@map("lead_finder_team_picks")
 }
 
 /// Which of the user's search profiles matched a lead.

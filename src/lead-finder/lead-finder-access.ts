@@ -1,4 +1,5 @@
 import { ForbiddenException } from '@nestjs/common'
+import { Plan } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 
 export interface LeadFinderUser {
@@ -6,13 +7,19 @@ export interface LeadFinderUser {
   role?: string
 }
 
-// Lead Finder is for paid plans only: an active, non-trial, unexpired
-// subscription (same rule as ApplyLogoService.isPaidSubscriber). SUPERADMIN
-// always has access, like Website Analysis.
+// Plans sold with Lead Finder. Starter is posting only; GROWTH is the legacy
+// plan with Autopilot-level access.
+const LEAD_FINDER_PLANS: Plan[] = [Plan.BUSINESS, Plan.AUTOPILOT, Plan.GROWTH]
+
+export const LEAD_FINDER_UPGRADE_MESSAGE =
+  'Lead Finder is available on the Business and Autopilot plans. Upgrade to find leads.'
+
+// Needs an active, non-trial, unexpired subscription to one of the plans
+// above. SUPERADMIN always has access.
 export async function hasLeadFinderAccess(user: LeadFinderUser): Promise<boolean> {
   if (user.role === 'SUPERADMIN') return true
   const sub = await prisma.subscription.findFirst({
-    where: { userId: user.id, isActive: true, isTrial: false },
+    where: { userId: user.id, isActive: true, isTrial: false, plan: { in: LEAD_FINDER_PLANS } },
     select: { expiresAt: true },
   })
   return !!sub && (!sub.expiresAt || sub.expiresAt.getTime() > Date.now())
@@ -20,6 +27,6 @@ export async function hasLeadFinderAccess(user: LeadFinderUser): Promise<boolean
 
 export async function assertLeadFinderAccess(user: LeadFinderUser): Promise<void> {
   if (!(await hasLeadFinderAccess(user))) {
-    throw new ForbiddenException('Lead Finder is available on paid plans. Upgrade to find leads.')
+    throw new ForbiddenException(LEAD_FINDER_UPGRADE_MESSAGE)
   }
 }

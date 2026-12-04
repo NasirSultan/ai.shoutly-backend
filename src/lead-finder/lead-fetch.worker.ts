@@ -11,6 +11,9 @@ import { buildDedupeKey } from './query-key'
 import { FacebookSource } from './sources/facebook.source'
 import { RedditSource } from './sources/reddit.source'
 
+// The database is far away, so Prisma's default 5s limit is too short.
+const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 }
+
 /**
  * Runs one fetch for one normalized query:
  * search the platform -> skip posts already stored -> classify only new ones
@@ -47,12 +50,12 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   async process(job: Job<LeadFetchJobData, LeadFetchJobResult>): Promise<LeadFetchJobResult> {
-    const { queryKey, platform, keywords, subreddits, topicKeywords, industry, lockToken } = job.data
+    const { queryKey, platform, keywords, subreddits, topicKeywords, lockToken } = job.data
     const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [] }
     try {
       const fetched = dedupeById(await this.search(platform, keywords, subreddits, local))
       const topic = topicKeywords?.length ? topicKeywords : keywords
-      return await this.store(queryKey, platform, topic, industry ?? null, fetched)
+      return await this.store(queryKey, platform, topic, fetched)
     } finally {
       await this.limits.releaseFetchLock(queryKey, lockToken)
     }
@@ -89,7 +92,6 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     queryKey: string,
     platform: LeadFetchJobData['platform'],
     topicKeywords: string[],
-    industry: string | null,
     fetched: FetchedPost[],
   ): Promise<LeadFetchJobResult> {
     const externalIds = fetched.map((p) => p.externalId)
@@ -106,7 +108,7 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     // Posts stored by another query keep their classification but still need a
     // relevance score for this query's topic.
     const toAnalyse = fetched.filter((p) => !linkedToQuery.has(p.externalId))
-    const analysed = toAnalyse.length ? await this.classifier.classify(toAnalyse, topicKeywords, industry) : new Map<string, PostAnalysis>()
+    const analysed = toAnalyse.length ? await this.classifier.classify(toAnalyse, topicKeywords) : new Map<string, PostAnalysis>()
     const now = new Date()
 
     const rows: Prisma.SocialRawPostCreateManyInput[] = fresh
@@ -129,6 +131,8 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
       ? new Date(now.getTime() - Math.max(leadFinderConfig().freshMinutes - 2, 0) * 60_000)
       : now
 
+    await this.refreshPosterLinks(existing, fetched)
+
     await prisma.$transaction(async (tx) => {
       if (existing.length) {
         await tx.socialRawPost.updateMany({
@@ -145,21 +149,15 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
             data: { placeCity: a.placeCity, placeState: a.placeState, placeCountry: a.placeCountry },
           })
         }
-        // Platform photo links expire, so a re-fetch stores the latest ones.
-        // Only the poster/image links are refreshed; the post content stays as first stored.
-        const byExternalId = new Map(fetched.map((p) => [p.externalId, p]))
-        for (const post of existing) {
-          const latest = byExternalId.get(post.externalId)
-          if (!latest || (!latest.authorAvatar && !latest.authorUrl && !latest.imageUrl)) continue
-          await tx.socialRawPost.update({
-            where: { id: post.id },
-            data: {
-              ...(latest.authorAvatar ? { authorAvatar: latest.authorAvatar } : {}),
-              ...(latest.authorUrl ? { authorUrl: latest.authorUrl } : {}),
-              ...(latest.imageUrl ? { imageUrl: latest.imageUrl } : {}),
-            },
-          })
-        }
+      }
+      // Posts saved before this check existed get its result now.
+      for (const directRequest of [true, false]) {
+        const ids = [...analysed].filter(([, a]) => a.directRequest === directRequest).map(([id]) => id)
+        if (!existing.length || !ids.length) continue
+        await tx.socialRawPost.updateMany({
+          where: { id: { in: existing.map((p) => p.id) }, externalId: { in: ids }, directRequest: null },
+          data: { directRequest },
+        })
       }
       if (rows.length) await tx.socialRawPost.createMany({ data: rows, skipDuplicates: true })
 
@@ -187,7 +185,7 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           skipDuplicates: true,
         })
       }
-    })
+    }, TX_OPTIONS)
 
     const result = {
       fetched: fetched.length,
@@ -198,6 +196,34 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     }
     this.logger.log(`Fetch ${queryKey}: ${JSON.stringify(result)}`)
     return result
+  }
+
+  /**
+   * Platform photo links expire, so a re-fetch stores the latest ones. Only the
+   * poster/image links change; the post content stays as first stored. One
+   * query for all posts, outside the transaction; links are only cosmetic, so a
+   * failure here never fails the fetch.
+   */
+  private async refreshPosterLinks(existing: { id: string; externalId: string }[], fetched: FetchedPost[]) {
+    const byExternalId = new Map(fetched.map((p) => [p.externalId, p]))
+    const values = existing.flatMap(({ id, externalId }) => {
+      const p = byExternalId.get(externalId)
+      if (!p || (!p.authorAvatar && !p.authorUrl && !p.imageUrl)) return []
+      return [Prisma.sql`(${id}::text, ${p.authorAvatar || null}::text, ${p.authorUrl || null}::text, ${p.imageUrl || null}::text)`]
+    })
+    if (!values.length) return
+    try {
+      await prisma.$executeRaw`
+        UPDATE "lead_finder_raw_posts" AS p
+        SET "authorAvatar" = coalesce(v.avatar, p."authorAvatar"),
+            "authorUrl" = coalesce(v.author_url, p."authorUrl"),
+            "imageUrl" = coalesce(v.image, p."imageUrl")
+        FROM (VALUES ${Prisma.join(values)}) AS v(id, avatar, author_url, image)
+        WHERE p.id = v.id
+      `
+    } catch (err: any) {
+      this.logger.warn(`Could not refresh poster links: ${err?.message ?? err}`)
+    }
   }
 }
 

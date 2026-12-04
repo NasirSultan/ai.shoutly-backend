@@ -18,7 +18,7 @@ export function buildQueryKey(
   platform: LeadPlatform,
   keywords: string[],
   subreddits: string[],
-  topic?: { keywords: string[]; industry: string | null },
+  topicKeywords: string[] = [],
   local?: { subreddits: string[]; facebookQueries: string[] },
 ): string {
   const scope: Record<string, unknown> = {
@@ -28,10 +28,7 @@ export function buildQueryKey(
   }
   // Relevance is scored against the topic, so a different topic is a different
   // cache entry. Left out when there is none, so older keys stay the same.
-  if (topic?.keywords.length) {
-    scope.topic = normalizeTerms(topic.keywords)
-    scope.industry = topic.industry?.trim().toLowerCase() || null
-  }
+  if (topicKeywords.length) scope.topic = normalizeTerms(topicKeywords)
   // A location-aware search fetches different posts, so it is its own cache
   // entry; users in the same place still share it. Left out when there is no
   // local search, so older keys stay the same.
@@ -45,6 +42,20 @@ export function buildQueryKey(
 export function buildFetchJobId(queryKey: string, freshMinutes: number, now = Date.now()): string {
   const bucket = Math.floor(now / (freshMinutes * 60_000))
   return `${queryKey}-${bucket}`
+}
+
+/**
+ * Job id for a search answered from saved posts: no queue job behind it, only
+ * the time its results may be shown. Polled like a real fetch.
+ */
+export function buildCachedJobId(queryKey: string, readyAt: number): string {
+  return `${queryKey}-c${readyAt}`
+}
+
+/** When a saved-posts search is ready (ms), or null for a real fetch job. */
+export function cachedReadyAt(jobId: string): number | null {
+  const m = /-c(\d{13})$/.exec(jobId)
+  return m ? Number(m[1]) : null
 }
 
 export function queryKeyFromJobId(jobId: string): string {

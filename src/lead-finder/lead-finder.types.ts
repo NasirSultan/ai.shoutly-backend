@@ -31,6 +31,8 @@ export interface PostClassification {
   placeCity: string | null
   placeState: string | null
   placeCountry: string | null
+  /** The author asks for the thing itself, not only for advice or a comparison */
+  directRequest: boolean
 }
 
 /** Classification of the post itself plus its relevance to the search topic. */
@@ -46,8 +48,6 @@ export interface LeadFetchJobData {
   subreddits: string[]
   /** What the seller offers, to score relevance against. Defaults to `keywords`. */
   topicKeywords?: string[]
-  /** The seller's industry, as context for scoring */
-  industry?: string | null
   /** Location-aware search: an extra Reddit run in these subreddits */
   localSubreddits?: string[]
   /** Location-aware search: Facebook phrases with the place name, searched first */
@@ -65,7 +65,13 @@ export interface LeadFetchJobResult {
 }
 
 export const leadFinderConfig = () => ({
-  freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 30),
+  /** Same search again within this time (12 hours) reuses saved posts, no Apify call */
+  freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 720),
+  /** A search answered from saved posts takes this long (random between the two), like a real one */
+  cachedWaitMinSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MIN_SECONDS ?? 20),
+  cachedWaitMaxSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MAX_SECONDS ?? 30),
+  /** Most new leads a user gets per UTC day, i.e. per search (admins: no limit) */
+  maxNewLeads: Number(process.env.LEAD_FINDER_MAX_NEW_LEADS ?? 10),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
   /** Top up a user with weaker genuine leads until they have this many open leads */

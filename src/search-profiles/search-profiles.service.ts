@@ -128,10 +128,8 @@ interface SearchSuggestions {
 export interface AutoProfileState {
   /** true = there is a profile and "Get leads" can run */
   ready: boolean
-  /** What the user still needs to set up. Keywords are required, industry only helps. */
-  missing: ('keywords' | 'industry')[]
-  /** "Industry › Sub-industry" from the dashboard settings */
-  industry: string | null
+  /** What the user still needs to set up */
+  missing: 'keywords'[]
   /** The user's own Website Analysis keywords (what they sell) */
   keywords: string[]
   /** AI phrases a buyer would write, searched as well as the keywords */
@@ -199,7 +197,7 @@ export class SearchProfilesService {
    */
   async getSuggestions(user: LeadFinderUser): Promise<ProfileSuggestions> {
     await assertLeadFinderAccess(user)
-    const [analysis, industry] = await Promise.all([this.loadWebsiteAnalysis(user.id), this.loadIndustry(user.id)])
+    const analysis = await this.loadWebsiteAnalysis(user.id)
     if (!analysis) {
       return {
         analysed: false,
@@ -213,7 +211,7 @@ export class SearchProfilesService {
       }
     }
 
-    const ai = await this.cachedSuggestions(user.id, analysis.summary, analysis.keywords, industry)
+    const ai = await this.cachedSuggestions(user.id, analysis.summary, analysis.keywords)
     return {
       analysed: true,
       source: analysis.source,
@@ -225,42 +223,38 @@ export class SearchProfilesService {
 
   /**
    * The user's one automatic profile, built from data they already have:
-   * their Website Analysis keywords (what they sell, used for scoring) and
-   * their dashboard industry. What is searched is those keywords plus a few
+   * their Website Analysis summary and keywords (what they sell; the keywords
+   * are also used for scoring). What is searched is those keywords plus a few
    * AI buyer phrases. Called each time Lead Finder opens, so a change to the
-   * keywords or industry is picked up without the user doing anything.
+   * business or keywords is picked up without the user doing anything.
    */
   async syncAutoProfile(user: LeadFinderUser): Promise<AutoProfileState> {
     await assertLeadFinderAccess(user)
     const isAdmin = user.role === 'SUPERADMIN'
-    const [analysis, industry, daily] = await Promise.all([
+    const [analysis, daily] = await Promise.all([
       this.loadWebsiteAnalysis(user.id),
-      this.loadIndustry(user.id),
       readDailySearch(this.redisService, user.id, isAdmin),
     ])
     const limits = { isAdmin, ...daily }
     const missing: AutoProfileState['missing'] = []
     if (!analysis) missing.push('keywords')
-    if (!industry) missing.push('industry')
 
     const existing = await prisma.searchProfile.findFirst({ where: { userId: user.id, auto: true } })
     if (!analysis) {
-      return { ready: false, missing, industry, keywords: [], buyerPhrases: [], profile: null, ...limits }
+      return { ready: false, missing, keywords: [], buyerPhrases: [], profile: null, ...limits }
     }
 
     const topicKeywords = analysis.keywords
     // AI phrases are a bonus: if the AI is down, search the user's own keywords.
     let ai: SearchSuggestions | null = null
     try {
-      ai = await this.cachedSuggestions(user.id, analysis.summary, topicKeywords, industry)
+      ai = await this.cachedSuggestions(user.id, analysis.summary, topicKeywords)
     } catch {
       ai = null
     }
 
     const sameTopic =
-      !!existing &&
-      existing.industry === industry &&
-      existing.topicKeywords.join('|') === topicKeywords.join('|')
+      !!existing && existing.topicKeywords.join('|') === topicKeywords.join('|')
     // A failed AI call must not replace a good profile with a weaker one.
     if (!ai && existing && sameTopic) return this.toAutoState(existing, missing, limits)
 
@@ -268,18 +262,17 @@ export class SearchProfilesService {
       .filter((k) => !topicKeywords.includes(k))
       .slice(0, AUTO_BUYER_PHRASES)
     const data = {
-      name: (industry ? `${industry} leads` : 'My leads').slice(0, 80),
+      name: 'My leads',
       summary: analysis.summary?.slice(0, 500) ?? null,
       keywords: cleanList([...buyerPhrases, ...topicKeywords], AUTO_SEARCH_KEYWORDS),
       subreddits: ai?.subreddits ?? [],
       exclusions: ai?.exclusions.length ? ai.exclusions : DEFAULT_EXCLUSIONS,
       platforms: ['REDDIT', 'FACEBOOK'] as SearchProfile['platforms'],
       topicKeywords,
-      industry,
     }
 
     if (existing) {
-      const unchanged = (['name', 'summary', 'keywords', 'subreddits', 'exclusions', 'platforms', 'topicKeywords', 'industry'] as const).every(
+      const unchanged = (['name', 'summary', 'keywords', 'subreddits', 'exclusions', 'platforms', 'topicKeywords'] as const).every(
         (k) => JSON.stringify(existing[k]) === JSON.stringify(data[k]),
       )
       const profile = unchanged ? existing : await prisma.searchProfile.update({ where: { id: existing.id }, data })
@@ -450,7 +443,6 @@ List subreddits from most active to least, and only ones whose main purpose is t
       ...limits,
       ready: true,
       missing,
-      industry: profile.industry,
       keywords: profile.topicKeywords,
       buyerPhrases: profile.keywords.filter((k) => !profile.topicKeywords.includes(k)),
       profile,
@@ -458,29 +450,15 @@ List subreddits from most active to least, and only ones whose main purpose is t
   }
 
   /** AI buyer phrases, subreddits and exclusions, cached until the inputs change. */
-  private async cachedSuggestions(userId: string, summary: string | null, keywords: string[], industry: string | null) {
+  private async cachedSuggestions(userId: string, summary: string | null, keywords: string[]) {
     const cacheKey = `lead-finder:suggestions:${userId}:${createHash('sha1')
-      .update(JSON.stringify([summary, keywords, industry]))
+      .update(JSON.stringify([summary, keywords]))
       .digest('hex')}`
     const cached = await this.readCache(cacheKey)
     if (cached) return cached
-    const ai = await this.suggestSearch(summary, keywords, industry)
+    const ai = await this.suggestSearch(summary, keywords)
     await this.writeCache(cacheKey, ai)
     return ai
-  }
-
-  /** "Industry › Sub-industry" from the dashboard settings, or null when not chosen. */
-  private async loadIndustry(userId: string): Promise<string | null> {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        industry: { select: { name: true } },
-        subIndustry: { select: { name: true, industry: { select: { name: true } } } },
-      },
-    })
-    const industryName = user?.industry?.name ?? user?.subIndustry?.industry?.name
-    const parts = [industryName, user?.subIndustry?.name].map((p) => p?.trim()).filter(Boolean)
-    return parts.length ? [...new Set(parts)].join(' › ') : null
   }
 
   list(user: LeadFinderUser) {
@@ -569,11 +547,9 @@ List subreddits from most active to least, and only ones whose main purpose is t
   private async suggestSearch(
     summary: string | null,
     serviceKeywords: string[],
-    industry: string | null,
   ): Promise<SearchSuggestions> {
     const prompt = `You help a business find people on Reddit and Facebook who want to hire or buy what it offers.
 
-Industry: ${industry ?? '(not set)'}
 Business summary: ${summary ?? '(none)'}
 What it offers (service keywords): ${serviceKeywords.join('; ')}
 

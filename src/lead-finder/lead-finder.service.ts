@@ -7,9 +7,9 @@ import { LeadFetchQueue } from './lead-fetch.queue'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
-import { buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
-import { localSearchPlan, matchesForFilter, recomputeLocationMatches } from './location'
+import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 
 type AuthUser = LeadFinderUser
@@ -45,9 +45,11 @@ export class LeadFinderService {
     const profile = await this.getOwnedProfile(user.id, profileId)
     const isAdmin = user.role === 'SUPERADMIN'
     // An earlier search that finished after the page was closed still counts.
-    await this.settlePendingSearch(user.id)
+    const settled = await this.settlePendingSearch(user.id)
     const daily = await readDailySearch(this.redis, user.id, isAdmin)
     if (daily.searchesLeftToday === 0) {
+      // The page may have been closed before the search was shown: save its leads now.
+      if (settled) await this.attachSavedPools(user, profile)
       throw new HttpException(
         "You've already searched for leads today. Your leads are saved below; the next search is available tomorrow.",
         HttpStatus.TOO_MANY_REQUESTS,
@@ -65,7 +67,6 @@ export class LeadFinderService {
       const lastFetchedAt = pool?.fetchedAt.toISOString() ?? null
 
       if (pool && pool.fetchedAt > freshSince) {
-        await this.attachPoolToUser(user.id, profile, queryKey)
         platforms.push({ platform, status: 'ready', jobId: null, lastFetchedAt })
         continue
       }
@@ -83,7 +84,6 @@ export class LeadFinderService {
               subreddits: platform === 'REDDIT' ? profile.subreddits : [],
               topicKeywords: profile.topicKeywords,
               ...this.localJobData(profile, platform),
-              industry: profile.industry,
               lockToken: token,
             },
             jobId,
@@ -97,6 +97,23 @@ export class LeadFinderService {
         // Another request is already fetching this exact query: wait on its job.
         const jobId = (await this.limits.getLockedJob(queryKey)) ?? buildFetchJobId(queryKey, freshMinutes)
         platforms.push({ platform, status: 'pending', jobId, lastFetchedAt })
+      }
+    }
+
+    // Everything is saved already: show it after a short wait, polled like a
+    // real fetch. With a real fetch running too, saved leads are attached now.
+    const { cachedWaitMinSeconds: minWait, cachedWaitMaxSeconds: maxWait } = leadFinderConfig()
+    const allCached = platforms.length > 0 && platforms.every((p) => p.status === 'ready')
+    const waitMs = Math.round((minWait + Math.random() * Math.max(maxWait - minWait, 0)) * 1000)
+    if (allCached && waitMs > 0) {
+      const readyAt = Date.now() + waitMs
+      for (const p of platforms) {
+        p.status = 'pending'
+        p.jobId = buildCachedJobId(this.queryKeyFor(profile, p.platform), readyAt)
+      }
+    } else {
+      for (const p of platforms) {
+        if (p.status === 'ready') await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, p.platform))
       }
     }
 
@@ -123,13 +140,17 @@ export class LeadFinderService {
     const platform = profile.platforms.find((p) => this.queryKeyFor(profile, p) === queryKey)
     if (!platform) throw new NotFoundException('This fetch does not belong to the profile')
 
-    const job = await this.queue.getJob(jobId)
+    const readyAt = cachedReadyAt(jobId)
+    if (readyAt !== null && Date.now() < readyAt) return { jobId, platform, state: 'running' as const }
+
+    // A saved-posts search has no queue job: it continues as 'missing' and reads the pool.
+    const job = readyAt === null ? await this.queue.getJob(jobId) : undefined
     const state = job ? await job.getState() : 'missing'
 
     if (state === 'completed' || state === 'missing') {
       const pool = await prisma.leadPool.findUnique({ where: { queryKey } })
       if (pool) {
-        const added = await this.attachPoolToUser(user.id, profile, queryKey)
+        const added = await this.attachPoolToUser(user, profile, queryKey)
         return {
           jobId,
           platform,
@@ -141,20 +162,21 @@ export class LeadFinderService {
           searchedAt: await recordDailySearch(this.redis, user.id),
         }
       }
-      if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Fetch not found' }
+      if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Search failed. Please try again in a moment.' }
     }
 
     if (state === 'failed') {
       // Reddit/Facebook or the AI failed: show the most recent saved results,
       // marked "may be outdated" in the UI.
       if (await prisma.leadPool.findUnique({ where: { queryKey } })) {
-        await this.attachPoolToUser(user.id, profile, queryKey)
+        await this.attachPoolToUser(user, profile, queryKey)
       }
       return {
         jobId,
         platform,
         state: 'failed' as const,
-        error: job?.failedReason ?? 'Fetch failed',
+        // The real reason is in the worker's log; users get a plain message.
+        error: 'Search failed. Please try again in a moment.',
         outdated: true,
       }
     }
@@ -216,6 +238,15 @@ export class LeadFinderService {
     const locationCounts = { NEARBY: 0, STATE: 0, COUNTRY: 0, UNKNOWN: 0, OUTSIDE: 0 } as Record<LeadLocationMatch, number>
     byLocation.forEach((c) => (locationCounts[c.locationMatch] = c._count._all))
 
+    const picks = await prisma.leadTeamPick.findMany({
+      where: { userId: user.id, rawPostId: { in: leads.map((l) => l.rawPostId) } },
+      select: { rawPostId: true },
+    })
+    const pickIds = new Set(picks.map((p) => p.rawPostId))
+    // A pick the AI accepted by itself is a normal lead.
+    const isTeamPick = (l: (typeof leads)[number]) =>
+      pickIds.has(l.rawPostId) && l.rawPost.classification !== 'GENUINE_LEAD'
+
     const statusCounts = { NEW: 0, REPLIED: 0, DISMISSED: 0 } as Record<FinderLeadStatus, number>
     counts.forEach((c) => (statusCounts[c.status] = c._count._all))
 
@@ -229,12 +260,14 @@ export class LeadFinderService {
         id: l.id,
         status: l.status,
         notALead: l.notALead,
-        score: l.score,
-        relevance: l.relevance,
+        // Chosen by our team, not by the AI: shown with a label instead of scores
+        teamPicked: isTeamPick(l),
+        score: isTeamPick(l) ? null : l.score,
+        relevance: isTeamPick(l) ? null : l.relevance,
         createdAt: l.createdAt,
         isStale: !l.rawPost.postedAt || l.rawPost.postedAt < staleBefore,
         // Added to reach the minimum lead count, below the normal thresholds
-        lowerMatch: l.score < minScore || l.relevance < minRelevance,
+        lowerMatch: !isTeamPick(l) && (l.score < minScore || l.relevance < minRelevance),
         reply: l.reply,
         replyGeneratedAt: l.replyGeneratedAt,
         profiles: l.profiles.map((p) => p.profile),
@@ -288,8 +321,15 @@ export class LeadFinderService {
    * leads are never reset (status stays Replied/Dismissed), and cross-posts
    * collapse into one lead through the (userId, dedupeKey) unique key.
    */
-  private async attachPoolToUser(userId: string, profile: SearchProfile, queryKey: string): Promise<number> {
-    const { minScore, minRelevance, minLeads, fillMinRelevance } = leadFinderConfig()
+  private async attachPoolToUser(user: AuthUser, profile: SearchProfile, queryKey: string): Promise<number> {
+    const userId = user.id
+    const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
+    const today = new Date()
+    today.setUTCHours(0, 0, 0, 0)
+    // One search a day, so "new today" is "new in this search" (both platforms together).
+    const newToday = await prisma.finderLead.count({ where: { userId, createdAt: { gte: today } } })
+    const room = user.role === 'SUPERADMIN' ? Infinity : Math.max(maxNewLeads - newToday, 0)
+    let added = await this.attachTeamPicks(userId, profile, room)
     const select = {
       id: true,
       dedupeKey: true,
@@ -305,19 +345,25 @@ export class LeadFinderService {
     const posts = await prisma.socialRawPost.findMany({
       where: {
         poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
-        classification: 'GENUINE_LEAD',
-        intentScore: { gte: minScore },
+        // Strict: a direct request counts even without buying details; nothing else does.
+        ...(profile.strict
+          ? { directRequest: true, classification: { not: 'TANGENTIAL_MENTION' as const } }
+          : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
       },
       select,
     })
-    let added = await this.createLeads(userId, profile.id, posts.filter(notExcluded))
+    const ownedBefore = await this.ownedKeys(userId)
+    const kept = posts.filter(notExcluded)
+    // Posts the user already has take no room, they only get linked to this profile.
+    const known = kept.filter((p) => ownedBefore.has(p.dedupeKey))
+    const best = uniqueByKey(kept.filter((p) => !ownedBefore.has(p.dedupeKey)).sort(byMatch)).slice(0, room - added)
+    added += await this.createLeads(userId, profile.id, [...known, ...best])
 
     // Fewer than `minLeads` open leads: top up with the best genuine leads
     // that missed the score thresholds (shown as "lower match" in the list).
     const open = await prisma.finderLead.count({ where: { userId, status: { not: 'DISMISSED' } } })
-    if (open < minLeads) {
-      const owned = await prisma.finderLead.findMany({ where: { userId }, select: { dedupeKey: true } })
-      const ownedKeys = new Set(owned.map((l) => l.dedupeKey))
+    if (!profile.strict && open < minLeads && added < room) {
+      const ownedKeys = await this.ownedKeys(userId)
       const candidates = await prisma.socialRawPost.findMany({
         where: {
           poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
@@ -327,17 +373,40 @@ export class LeadFinderService {
       })
       const fill = candidates
         .filter((p) => !ownedKeys.has(p.dedupeKey) && notExcluded(p))
-        .sort(
-          (a, b) =>
-            (b.poolLinks[0]?.relevance ?? 0) - (a.poolLinks[0]?.relevance ?? 0) || b.intentScore - a.intentScore,
-        )
-      // Cross-posts share a dedupeKey: keep one per key so the count is right.
-      const unique = [...new Map(fill.map((p) => [p.dedupeKey, p])).values()].slice(0, minLeads - open)
+        .sort(byMatch)
+      const unique = uniqueByKey(fill).slice(0, Math.min(minLeads - open, room - added))
       added += await this.createLeads(userId, profile.id, unique)
     }
-    // New leads start as UNKNOWN; place them against the business location.
-    if (added > 0) await recomputeLocationMatches(userId, profile.placeNames)
+    // New leads start as UNKNOWN; place them against the business location
+    // (no location set: UNKNOWN is already right).
+    if (added > 0 && readPlaceNames(profile.placeNames)) await recomputeLocationMatches(userId, profile.placeNames)
     return added
+  }
+
+  private async ownedKeys(userId: string): Promise<Set<string>> {
+    const owned = await prisma.finderLead.findMany({ where: { userId }, select: { dedupeKey: true } })
+    return new Set(owned.map((l) => l.dedupeKey))
+  }
+
+  /** Posts our team picked for this user, when the search is about the same topic. */
+  private async attachTeamPicks(userId: string, profile: SearchProfile, room: number): Promise<number> {
+    const picks = await prisma.leadTeamPick.findMany({
+      where: { userId },
+      select: {
+        topics: true,
+        rawPost: {
+          select: { id: true, dedupeKey: true, intentScore: true, poolLinks: { select: { relevance: true }, take: 1 } },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    })
+    if (!picks.length) return 0
+    const owned = await this.ownedKeys(userId)
+    const posts = picks
+      .filter((p) => matchesTopic(p.topics, [...profile.topicKeywords, ...profile.keywords]))
+      .map((p) => p.rawPost)
+      .filter((p) => !owned.has(p.dedupeKey))
+    return this.createLeads(userId, profile.id, uniqueByKey(posts).slice(0, room))
   }
 
   private async createLeads(
@@ -374,15 +443,24 @@ export class LeadFinderService {
    * completed, today's search is used (dated when it finished). Failed or
    * lost jobs don't count.
    */
-  private async settlePendingSearch(userId: string) {
+  private async settlePendingSearch(userId: string): Promise<boolean> {
     const pending = await takePendingSearch(this.redis, userId)
-    if (!pending) return
+    if (!pending) return false
     for (const jobId of pending.jobIds) {
+      const readyAt = cachedReadyAt(jobId)
+      if (readyAt !== null) {
+        if (Date.now() < readyAt) {
+          await setPendingSearch(this.redis, userId, pending.jobIds)
+          return false
+        }
+        await recordDailySearch(this.redis, userId, new Date(readyAt))
+        return true
+      }
       const job = await this.queue.getJob(jobId)
       const state = job ? await job.getState() : 'missing'
       if (state === 'completed') {
         await recordDailySearch(this.redis, userId, new Date(job?.finishedOn ?? Date.now()))
-        return
+        return true
       }
       if (state === 'missing') {
         // Completed jobs are removed after an hour: a pool written since the
@@ -390,14 +468,22 @@ export class LeadFinderService {
         const pool = await prisma.leadPool.findUnique({ where: { queryKey: queryKeyFromJobId(jobId) } })
         if (pool && pool.fetchedAt.getTime() >= new Date(pending.startedAt).getTime() - leadFinderConfig().freshMinutes * 60_000) {
           await recordDailySearch(this.redis, userId, pool.fetchedAt)
-          return
+          return true
         }
       }
       if (state !== 'failed' && state !== 'missing') {
         // Still running: keep waiting for it.
         await setPendingSearch(this.redis, userId, pending.jobIds)
-        return
+        return false
       }
+    }
+    return false
+  }
+
+  /** Turns whatever is saved for the profile's searches into the user's leads. */
+  private async attachSavedPools(user: AuthUser, profile: SearchProfile) {
+    for (const platform of profile.platforms) {
+      await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, platform))
     }
   }
 
@@ -412,7 +498,7 @@ export class LeadFinderService {
       platform,
       profile.keywords,
       profile.subreddits,
-      { keywords: profile.topicKeywords, industry: profile.industry },
+      profile.topicKeywords,
       localSearchPlan(profile),
     )
   }
@@ -442,4 +528,26 @@ export function matchesExclusion(text: string, exclusions: string[]): boolean {
 function snippet(body: string, max = 320) {
   const clean = body.replace(/\s+/g, ' ').trim()
   return clean.length > max ? `${clean.slice(0, max).trimEnd()}…` : clean
+}
+
+/** Best relevance first, then intent. */
+function byMatch(a: RankedPost, b: RankedPost): number {
+  return (b.poolLinks[0]?.relevance ?? 0) - (a.poolLinks[0]?.relevance ?? 0) || b.intentScore - a.intentScore
+}
+
+interface RankedPost {
+  intentScore: number
+  poolLinks: { relevance: number }[]
+}
+
+/** Cross-posts share a dedupeKey: keeps the first per key so counts are right. */
+function uniqueByKey<T extends { dedupeKey: string }>(posts: T[]): T[] {
+  const seen = new Set<string>()
+  return posts.filter((p) => !seen.has(p.dedupeKey) && !!seen.add(p.dedupeKey))
+}
+
+/** True when any search keyword contains one of the topics as whole words. */
+export function matchesTopic(topics: string[], keywords: string[]): boolean {
+  const pad = (v: string) => ` ${v.toLowerCase().replace(/[^a-z0-9+]+/g, ' ').trim()} `
+  return topics.some((t) => pad(t).trim() !== '' && keywords.some((k) => pad(k).includes(pad(t))))
 }
