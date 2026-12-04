@@ -48,8 +48,9 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
 
   async process(job: Job<LeadFetchJobData, LeadFetchJobResult>): Promise<LeadFetchJobResult> {
     const { queryKey, platform, keywords, subreddits, topicKeywords, industry, lockToken } = job.data
+    const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [] }
     try {
-      const fetched = dedupeById(await this.search(platform, keywords, subreddits))
+      const fetched = dedupeById(await this.search(platform, keywords, subreddits, local))
       const topic = topicKeywords?.length ? topicKeywords : keywords
       return await this.store(queryKey, platform, topic, industry ?? null, fetched)
     } finally {
@@ -57,18 +58,31 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async search(platform: LeadFetchJobData['platform'], keywords: string[], subreddits: string[]) {
+  private async search(
+    platform: LeadFetchJobData['platform'],
+    keywords: string[],
+    subreddits: string[],
+    local: { subreddits: string[]; facebookQueries: string[] },
+  ) {
     const cfg = leadFinderConfig()
     const mock = process.env.APIFY_MOCK === 'true'
     if (platform === 'REDDIT') {
       if (!mock) await this.limits.takeApifyCall('REDDIT', 'reddit-search')
-      return this.reddit.search(keywords, subreddits, cfg.redditLimit)
+      const posts = await this.reddit.search(keywords, subreddits, cfg.redditLimit)
+      if (!local.subreddits.length) return posts
+      // Location-aware: the same phrases again, only in the local subreddits
+      // (r/kolkata, r/westbengal). One extra run.
+      if (!mock) await this.limits.takeApifyCall('REDDIT', 'reddit-search-local')
+      return [...(await this.reddit.search(keywords, local.subreddits, cfg.redditLocalLimit)), ...posts]
     }
+    // Location-aware: phrases with the place name go first, so the limited
+    // Facebook runs are spent on local posts.
+    const queries = [...new Set([...local.facebookQueries, ...keywords])]
     if (!mock) {
-      const runs = Math.min(keywords.length, cfg.facebookQueries)
+      const runs = Math.min(queries.length, cfg.facebookQueries)
       for (let i = 0; i < runs; i++) await this.limits.takeApifyCall('FACEBOOK', 'facebook-search')
     }
-    return this.facebook.search(keywords, cfg.facebookLimit, cfg.facebookQueries)
+    return this.facebook.search(queries, cfg.facebookLimit, cfg.facebookQueries)
   }
 
   private async store(
@@ -121,6 +135,16 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           where: { id: { in: existing.map((p) => p.id) } },
           data: { lastSeenAt: now },
         })
+        // Posts stored before location tagging get the place the AI just read,
+        // without overwriting a place already stored.
+        for (const post of existing) {
+          const a = analysed.get(post.externalId)
+          if (!a || (!a.placeCity && !a.placeState && !a.placeCountry)) continue
+          await tx.socialRawPost.updateMany({
+            where: { id: post.id, placeCity: null, placeState: null, placeCountry: null },
+            data: { placeCity: a.placeCity, placeState: a.placeState, placeCountry: a.placeCountry },
+          })
+        }
         // Platform photo links expire, so a re-fetch stores the latest ones.
         // Only the poster/image links are refreshed; the post content stays as first stored.
         const byExternalId = new Map(fetched.map((p) => [p.externalId, p]))

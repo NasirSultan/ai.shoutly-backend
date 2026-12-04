@@ -27,6 +27,10 @@ export interface PostClassification {
   sentimentReason: string | null
   summary: string | null
   need: string | null
+  /** Where the poster is, as the AI read it (null = no clue) */
+  placeCity: string | null
+  placeState: string | null
+  placeCountry: string | null
 }
 
 /** Classification of the post itself plus its relevance to the search topic. */
@@ -44,6 +48,10 @@ export interface LeadFetchJobData {
   topicKeywords?: string[]
   /** The seller's industry, as context for scoring */
   industry?: string | null
+  /** Location-aware search: an extra Reddit run in these subreddits */
+  localSubreddits?: string[]
+  /** Location-aware search: Facebook phrases with the place name, searched first */
+  localFacebookQueries?: string[]
   lockToken: string
 }
 
@@ -65,6 +73,8 @@ export const leadFinderConfig = () => ({
   /** Weakest relevance a top-up lead may have, so unrelated posts never fill in */
   fillMinRelevance: Number(process.env.LEAD_FINDER_FILL_MIN_RELEVANCE ?? 20),
   redditLimit: Number(process.env.LEAD_FINDER_REDDIT_LIMIT ?? 100),
+  /** Posts from the extra local-subreddit run (location-aware search) */
+  redditLocalLimit: Number(process.env.LEAD_FINDER_REDDIT_LOCAL_LIMIT ?? 50),
   facebookLimit: Number(process.env.LEAD_FINDER_FACEBOOK_LIMIT ?? 10),
   facebookQueries: Number(process.env.LEAD_FINDER_FACEBOOK_QUERIES ?? 2),
   userFetchesPerMin: Number(process.env.LEAD_FINDER_USER_FETCHES_PER_MIN ?? 4),

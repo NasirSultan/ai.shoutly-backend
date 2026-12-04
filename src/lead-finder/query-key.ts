@@ -19,6 +19,7 @@ export function buildQueryKey(
   keywords: string[],
   subreddits: string[],
   topic?: { keywords: string[]; industry: string | null },
+  local?: { subreddits: string[]; facebookQueries: string[] },
 ): string {
   const scope: Record<string, unknown> = {
     platform,
@@ -31,6 +32,11 @@ export function buildQueryKey(
     scope.topic = normalizeTerms(topic.keywords)
     scope.industry = topic.industry?.trim().toLowerCase() || null
   }
+  // A location-aware search fetches different posts, so it is its own cache
+  // entry; users in the same place still share it. Left out when there is no
+  // local search, so older keys stay the same.
+  const localTerms = platform === 'REDDIT' ? normalizeTerms(local?.subreddits) : normalizeTerms(local?.facebookQueries)
+  if (localTerms.length) scope.local = localTerms
   const hash = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0, 32)
   return `${platform.toLowerCase()}_${hash}`
 }

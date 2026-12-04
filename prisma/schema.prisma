@@ -952,6 +952,24 @@ enum FinderLeadStatus {
   DISMISSED
 }
 
+/// How far from its own location a business wants leads.
+enum LeadArea {
+  NEARBY
+  STATE
+  COUNTRY
+  WORLDWIDE
+}
+
+/// Where a lead's poster is compared with the business location. Declared
+/// closest-first, so sorting by it puts local leads on top.
+enum LeadLocationMatch {
+  NEARBY
+  STATE
+  COUNTRY
+  UNKNOWN
+  OUTSIDE
+}
+
 /// What a user searches for: keywords, subreddits and words to exclude.
 model SearchProfile {
   id         String         @id @default(uuid())
@@ -973,6 +991,17 @@ model SearchProfile {
   topicKeywords String[]    @default([])
   /// "Industry › Sub-industry" from the dashboard settings, for scoring context
   industry      String?
+  /// Business location, set by the user on the Lead Finder page. Not touched
+  /// when the automatic profile is rebuilt from Website Analysis.
+  country       String?
+  state         String?
+  city          String?
+  area          LeadArea    @default(WORLDWIDE)
+  /// AI-suggested local subreddits for `area` (searched on top of the normal search)
+  localSubreddits String[]  @default([])
+  /// Lowercase names used to match a post's place: { nearby: [...], state: [...], country: [...] }.
+  /// Includes aliases (Calcutta), neighbourhoods and nearby towns.
+  placeNames    Json?
   createdAt  DateTime       @default(now())
   updatedAt  DateTime       @updatedAt
 
@@ -1018,6 +1047,11 @@ model SocialRawPost {
   summary         String?
   /// What they need, in a few words (null when not a lead)
   need            String?
+  /// Where the poster (or the work) is, as the AI read it from the text,
+  /// subreddit or group name. Null when there is no clue.
+  placeCity       String?
+  placeState      String?
+  placeCountry    String?
   fetchedAt       DateTime           @default(now())
   lastSeenAt      DateTime           @default(now())
 
@@ -1072,6 +1106,9 @@ model FinderLead {
   /// AI-written reply for the user to copy, made only when they ask for it
   reply            String?
   replyGeneratedAt DateTime?
+  /// The post's place compared with the user's business location (recomputed
+  /// when either changes)
+  locationMatch    LeadLocationMatch @default(UNKNOWN)
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
 
@@ -1081,6 +1118,7 @@ model FinderLead {
   @@unique([userId, rawPostId])
   @@unique([userId, dedupeKey])
   @@index([userId, status, createdAt])
+  @@index([userId, locationMatch])
   @@map("lead_finder_leads")
 }
 

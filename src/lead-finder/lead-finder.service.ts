@@ -1,5 +1,5 @@
 import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common'
-import { FinderLeadStatus, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
+import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { readDailySearch, recordDailySearch, setPendingSearch, takePendingSearch } from './daily-search'
@@ -9,6 +9,7 @@ import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
 import { buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
+import { localSearchPlan, matchesForFilter, recomputeLocationMatches } from './location'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 
 type AuthUser = LeadFinderUser
@@ -81,6 +82,7 @@ export class LeadFinderService {
               keywords: profile.keywords,
               subreddits: platform === 'REDDIT' ? profile.subreddits : [],
               topicKeywords: profile.topicKeywords,
+              ...this.localJobData(profile, platform),
               industry: profile.industry,
               lockToken: token,
             },
@@ -166,6 +168,7 @@ export class LeadFinderService {
     const { staleDays, minScore, minRelevance } = leadFinderConfig()
     const staleBefore = new Date(Date.now() - staleDays * 86_400_000)
 
+    const locationMatches = matchesForFilter(q.location)
     const rawPost: Prisma.SocialRawPostWhereInput = {}
     if (q.platform) rawPost.platform = q.platform
     if (q.sentiment) rawPost.sentiment = q.sentiment
@@ -175,11 +178,17 @@ export class LeadFinderService {
       ...(q.status ? { status: q.status } : {}),
       ...(q.profileId ? { profiles: { some: { profileId: q.profileId } } } : {}),
       ...(Object.keys(rawPost).length ? { rawPost } : {}),
+      ...(locationMatches ? { locationMatch: { in: locationMatches } } : {}),
     }
+    const newest: Prisma.FinderLeadOrderByWithRelationInput[] = [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
     const orderBy: Prisma.FinderLeadOrderByWithRelationInput[] =
-      q.sort === 'score' ? [{ score: 'desc' }, { createdAt: 'desc' }] : [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
+      q.sort === 'score'
+        ? [{ score: 'desc' }, { createdAt: 'desc' }]
+        : q.sort === 'nearest'
+          ? [{ locationMatch: 'asc' }, ...newest] // enum is declared closest-first
+          : newest
 
-    const [leads, total, counts] = await Promise.all([
+    const [leads, total, counts, byLocation] = await Promise.all([
       prisma.finderLead.findMany({
         where,
         orderBy,
@@ -197,7 +206,15 @@ export class LeadFinderService {
         where: { ...where, status: undefined },
         _count: { _all: true },
       }),
+      // Location tab counts ignore the location filter, like the status tabs.
+      prisma.finderLead.groupBy({
+        by: ['locationMatch'],
+        where: { ...where, locationMatch: undefined },
+        _count: { _all: true },
+      }),
     ])
+    const locationCounts = { NEARBY: 0, STATE: 0, COUNTRY: 0, UNKNOWN: 0, OUTSIDE: 0 } as Record<LeadLocationMatch, number>
+    byLocation.forEach((c) => (locationCounts[c.locationMatch] = c._count._all))
 
     const statusCounts = { NEW: 0, REPLIED: 0, DISMISSED: 0 } as Record<FinderLeadStatus, number>
     counts.forEach((c) => (statusCounts[c.status] = c._count._all))
@@ -207,6 +224,7 @@ export class LeadFinderService {
       pageSize,
       total,
       statusCounts,
+      locationCounts,
       leads: leads.map((l) => ({
         id: l.id,
         status: l.status,
@@ -220,6 +238,12 @@ export class LeadFinderService {
         reply: l.reply,
         replyGeneratedAt: l.replyGeneratedAt,
         profiles: l.profiles.map((p) => p.profile),
+        location: {
+          match: l.locationMatch,
+          city: l.rawPost.placeCity,
+          state: l.rawPost.placeState,
+          country: l.rawPost.placeCountry,
+        },
         post: {
           platform: l.rawPost.platform,
           source: l.rawPost.source,
@@ -311,6 +335,8 @@ export class LeadFinderService {
       const unique = [...new Map(fill.map((p) => [p.dedupeKey, p])).values()].slice(0, minLeads - open)
       added += await this.createLeads(userId, profile.id, unique)
     }
+    // New leads start as UNKNOWN; place them against the business location.
+    if (added > 0) await recomputeLocationMatches(userId, profile.placeNames)
     return added
   }
 
@@ -382,10 +408,21 @@ export class LeadFinderService {
   }
 
   private queryKeyFor(profile: SearchProfile, platform: LeadPlatform) {
-    return buildQueryKey(platform, profile.keywords, profile.subreddits, {
-      keywords: profile.topicKeywords,
-      industry: profile.industry,
-    })
+    return buildQueryKey(
+      platform,
+      profile.keywords,
+      profile.subreddits,
+      { keywords: profile.topicKeywords, industry: profile.industry },
+      localSearchPlan(profile),
+    )
+  }
+
+  /** The location-aware part of a fetch job, only for the platform it applies to. */
+  private localJobData(profile: SearchProfile, platform: LeadPlatform) {
+    const plan = localSearchPlan(profile)
+    return platform === 'REDDIT'
+      ? { localSubreddits: plan.subreddits }
+      : { localFacebookQueries: plan.facebookQueries }
   }
 }
 

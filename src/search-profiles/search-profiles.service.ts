@@ -1,5 +1,5 @@
 import { BadGatewayException, BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
-import { Prisma, SearchProfile } from '@prisma/client'
+import { LeadArea, Prisma, SearchProfile } from '@prisma/client'
 import { createHash } from 'crypto'
 import OpenAI from 'openai'
 import { prisma } from '../lib/prisma'
@@ -11,6 +11,9 @@ import { LeadFinderUser, assertLeadFinderAccess } from '../lead-finder/lead-find
 import { normalizeTerms } from '../lead-finder/query-key'
 import { DailySearchState, readDailySearch } from '../lead-finder/daily-search'
 import { CreateSearchProfileDto, UpdateSearchProfileDto } from './dto/search-profile.dto'
+import { SetLocationDto } from './dto/set-location.dto'
+import { PlaceNames, normalizePlace, recomputeLocationMatches } from '../lead-finder/location'
+import { RedditSource, SubredditInfo } from '../lead-finder/sources/reddit.source'
 
 const CHAT_MODEL = 'deepseek-chat'
 const MAX_PROFILES_PER_USER = 10
@@ -26,6 +29,91 @@ const AUTO_BUYER_PHRASES = 4
 const AUTO_SEARCH_KEYWORDS = 12
 // Used when the AI can't suggest exclusions: people selling, not buying.
 const DEFAULT_EXCLUSIONS = ['[for hire]', 'looking for work', 'open to work']
+
+// Place names and local subreddits only change when the location does.
+const PLACE_CACHE_SECONDS = 30 * 24 * 60 * 60
+const MAX_LOCAL_SUBREDDITS = 3
+const MAX_PLACE_NAMES = 30
+
+/** What the AI returns for a location (cached per location, shared by everyone there). */
+export interface PlaceSuggestions {
+  city: string | null
+  state: string | null
+  country: string | null
+  names: PlaceNames
+  citySubreddits: string[]
+  stateSubreddits: string[]
+  countrySubreddits: string[]
+}
+
+/** Smaller local subreddits rarely have anyone asking to hire. */
+const MIN_LOCAL_SUBSCRIBERS = 1000
+
+/**
+ * Orders local subreddits by real member counts from a Reddit subreddit
+ * search for the place. Keeps the AI's suggestions that Reddit confirms, plus
+ * results named after the place (r/kolkata, r/kolkatacity), biggest first.
+ * With no search results (mock mode, Apify down) the AI's list is kept as is.
+ */
+export function rankLocalSubreddits(aiList: string[], found: SubredditInfo[], placeName: string | null): string[] {
+  if (!found.length) return aiList
+  const token = normalizePlace(placeName).replace(/ /g, '')
+  return found
+    .filter((s) => s.subscribers >= MIN_LOCAL_SUBSCRIBERS && (aiList.includes(s.name) || (!!token && s.name.includes(token))))
+    .sort((a, b) => b.subscribers - a.subscribers)
+    .map((s) => s.name)
+    .filter((name) => SUBREDDIT_NAME.test(name))
+    .slice(0, MAX_LOCAL_SUBREDDITS)
+}
+
+/** Local subreddits searched for an area: closest first, at most three. */
+export function subredditsForArea(area: LeadArea, place: PlaceSuggestions): string[] {
+  const pick =
+    area === 'NEARBY'
+      ? [...place.citySubreddits.slice(0, 2), ...place.stateSubreddits.slice(0, 1)]
+      : area === 'STATE'
+        ? [...place.stateSubreddits.slice(0, 2), ...place.citySubreddits.slice(0, 1)]
+        : area === 'COUNTRY'
+          ? place.countrySubreddits
+          : []
+  return [...new Set(pick)].slice(0, MAX_LOCAL_SUBREDDITS)
+}
+
+/** Turns the AI's JSON into place suggestions, keeping the user's own spelling as a fallback. */
+export function parsePlaceSuggestions(
+  data: any,
+  input: { country: string | null; state: string | null; city: string | null },
+): PlaceSuggestions {
+  const text = (v: unknown) =>
+    typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'null' ? v.trim().slice(0, 80) : null
+  const names = (list: unknown, ...own: (string | null)[]) =>
+    [...new Set([...own, ...(Array.isArray(list) ? list.map(String) : [])].map((n) => normalizePlace(n)).filter(Boolean))].slice(
+      0,
+      MAX_PLACE_NAMES,
+    )
+  const subs = (v: unknown) =>
+    normalizeTerms(Array.isArray(v) ? v.map(String) : [])
+      .filter((s) => SUBREDDIT_NAME.test(s))
+      .slice(0, MAX_LOCAL_SUBREDDITS)
+
+  const city = text(data?.city) ?? input.city
+  const state = text(data?.state) ?? input.state
+  const country = text(data?.country) ?? input.country
+  return {
+    city,
+    state,
+    country,
+    names: {
+      // The user's own spelling counts too ("calcutta" typed, "Kolkata" stored).
+      nearby: city ? names(data?.nearbyNames, city, input.city) : [],
+      state: state ? names(data?.stateNames, state, input.state) : [],
+      country: country ? names(data?.countryNames, country, input.country) : [],
+    },
+    citySubreddits: city ? subs(data?.citySubreddits) : [],
+    stateSubreddits: state ? subs(data?.stateSubreddits) : [],
+    countrySubreddits: country ? subs(data?.countrySubreddits) : [],
+  }
+}
 
 /** What the AI suggests from the Website Analysis (cached per input). */
 interface SearchSuggestions {
@@ -101,6 +189,7 @@ export class SearchProfilesService {
     private readonly aiUsageLogService: AiUsageLogService,
     private readonly redisService: RedisService,
     private readonly monitoring: MonitoringService,
+    private readonly reddit: RedditSource,
   ) {}
 
   /**
@@ -207,6 +296,148 @@ export class SearchProfilesService {
         if (profile) return this.toAutoState(profile, missing, limits)
       }
       throw err
+    }
+  }
+
+  /**
+   * Saves where the business is and how far it serves, on the user's
+   * automatic profile. One AI call (cached per location) turns the place into
+   * its local subreddits and the names a post may use for it (Calcutta,
+   * Salt Lake, Howrah...), then every lead is re-matched to the new location.
+   * The next "Get leads" runs the local search (it has its own cache key).
+   */
+  async setLocation(user: LeadFinderUser, dto: SetLocationDto) {
+    await assertLeadFinderAccess(user)
+    const profile = await prisma.searchProfile.findFirst({ where: { userId: user.id, auto: true } })
+    if (!profile) {
+      throw new BadRequestException('Set up Lead Finder first (Website Analysis keywords), then choose your location.')
+    }
+
+    const clean = (v?: string) => v?.trim().replace(/\s+/g, ' ') || null
+    const input = { country: clean(dto.country), state: clean(dto.state), city: clean(dto.city) }
+    const required: Record<LeadArea, (keyof typeof input)[]> = {
+      NEARBY: ['country', 'city'],
+      STATE: ['country', 'state'],
+      COUNTRY: ['country'],
+      WORLDWIDE: [],
+    }
+    const missing = required[dto.area].filter((k) => !input[k])
+    if (missing.length) throw new BadRequestException(`Please fill in: ${missing.join(', ')}.`)
+
+    const place = input.country || input.state || input.city ? await this.cachedPlace(input) : null
+    const updated = await prisma.searchProfile.update({
+      where: { id: profile.id },
+      data: {
+        area: dto.area,
+        // The AI's standard spelling (Kolkata for "calcutta") is what gets searched.
+        country: place?.country ?? null,
+        state: place?.state ?? null,
+        city: place?.city ?? null,
+        localSubreddits: place ? subredditsForArea(dto.area, place) : [],
+        placeNames: place ? (place.names as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+      },
+    })
+    await recomputeLocationMatches(user.id, updated.placeNames)
+    return updated
+  }
+
+  private async cachedPlace(input: { country: string | null; state: string | null; city: string | null }) {
+    const cacheKey = `lead-finder:place:${createHash('sha1')
+      .update(JSON.stringify([input.country, input.state, input.city].map((v) => normalizePlace(v))))
+      .digest('hex')}`
+    try {
+      const cached = await this.redisService.getClient().get(cacheKey)
+      if (cached) return JSON.parse(String(cached)) as PlaceSuggestions
+    } catch {
+      // Cache down: ask the AI.
+    }
+    const { place, fromAi } = await this.suggestPlace(input)
+    // Only cache real AI answers, so a fallback is retried next time.
+    if (fromAi) {
+      try {
+        await this.redisService.getClient().set(cacheKey, JSON.stringify(place), { EX: PLACE_CACHE_SECONDS })
+      } catch (err) {
+        this.logger.warn(`Place cache unavailable: ${(err as Error).message}`)
+      }
+    }
+    return place
+  }
+
+  /**
+   * Standard names, aliases and local subreddits for a place. If the AI is
+   * down, the user's own spelling is used and there is no local Reddit
+   * search, so saving a location never fails because of the AI.
+   */
+  private async suggestPlace(input: {
+    country: string | null
+    state: string | null
+    city: string | null
+  }): Promise<{ place: PlaceSuggestions; fromAi: boolean }> {
+    const prompt = `A business is located here. Help find social media posts from people near it.
+
+Country: ${input.country ?? '(not given)'}
+State / region: ${input.state ?? '(not given)'}
+City: ${input.city ?? '(not given)'}
+
+Return ONLY a JSON object:
+{
+  "city": "standard English name of the city, or null",
+  "state": "standard English name of the state/region (fill it in from the city if not given), or null",
+  "country": "standard English name of the country (fill it in if not given), or null",
+  "nearbyNames": ["lowercase names a local post might use for the city or places within about 30 km: the city, old names and common spellings (e.g. calcutta), well-known neighbourhoods and districts, and nearby towns. Up to 25"],
+  "stateNames": ["lowercase names for the state: full name and common short forms (e.g. west bengal, wb, bengal)"],
+  "countryNames": ["lowercase names for the country (e.g. india, bharat)"],
+  "citySubreddits": ["up to 3 REAL, active subreddits for the city, no r/ prefix (e.g. kolkata). Empty if unsure"],
+  "stateSubreddits": ["up to 3 REAL, active subreddits for the state/region. Empty if unsure"],
+  "countrySubreddits": ["up to 3 REAL, active subreddits where people in this country ask for local services or businesses. Empty if unsure"]
+}
+List subreddits from most active to least, and only ones whose main purpose is that place (never a general subreddit for a city list). Never invent subreddit names; leave a list empty instead.`
+
+    try {
+      const completion = await deepseek.chat.completions.create({
+        model: CHAT_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+        response_format: { type: 'json_object' },
+        temperature: 0,
+        max_tokens: 900,
+      })
+      this.aiUsageLogService.logText({
+        userId: null,
+        provider: 'DEEPSEEK',
+        model: CHAT_MODEL,
+        operation: 'TEXT_GENERATION',
+        promptTokens: completion.usage?.prompt_tokens ?? 0,
+        completionTokens: completion.usage?.completion_tokens ?? 0,
+        metadata: { step: 'lead_finder_place' },
+      })
+      const data = JSON.parse(completion.choices[0]?.message?.content ?? '')
+      const place = parsePlaceSuggestions(data, input)
+      // The AI can't tell which subreddits are active (it put r/calcutta
+      // before r/kolkata, which has ~490k members), so Reddit decides.
+      const [city, state, country] = await Promise.all([
+        this.searchSubreddits(place.city),
+        this.searchSubreddits(place.state),
+        this.searchSubreddits(place.country),
+      ])
+      place.citySubreddits = rankLocalSubreddits(place.citySubreddits, city, place.city)
+      place.stateSubreddits = rankLocalSubreddits(place.stateSubreddits, state, place.state)
+      place.countrySubreddits = rankLocalSubreddits(place.countrySubreddits, country, place.country)
+      return { place, fromAi: true }
+    } catch (error: any) {
+      void this.monitoring.recordServiceError('deepseek')
+      this.logger.warn(`DeepSeek place suggestions failed, using the typed location: ${error?.message ?? error}`)
+      return { place: parsePlaceSuggestions(null, input), fromAi: false }
+    }
+  }
+
+  /** Reddit's subreddit search for a place name; [] when it can't run (keeps the AI's list). */
+  private async searchSubreddits(name: string | null): Promise<SubredditInfo[]> {
+    if (!name) return []
+    try {
+      return await this.reddit.findSubreddits(name)
+    } catch (err) {
+      this.logger.warn(`Subreddit search for "${name}" failed, keeping the AI's list: ${(err as Error).message}`)
+      return []
     }
   }
 

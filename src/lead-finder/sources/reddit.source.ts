@@ -55,9 +55,36 @@ function redditImage(item: Record<string, any>): string | null {
   return thumb.startsWith('https://') ? thumb.replace(/&amp;/g, '&') : null
 }
 
+export interface SubredditInfo {
+  /** Lowercase name, no r/ */
+  name: string
+  subscribers: number
+}
+
+/** A subreddit search result, or null for NSFW/private ones nobody can post in. */
+export function normalizeSubredditItem(item: Record<string, any>): SubredditInfo | null {
+  const name = String(item.display_name ?? '').trim().toLowerCase()
+  if (!name || item.over18 || !['public', 'restricted'].includes(item.subreddit_type)) return null
+  return { name, subscribers: Number(item.subscribers ?? 0) }
+}
+
 @Injectable()
 export class RedditSource {
   constructor(private readonly apify: ApifyService) {}
+
+  /**
+   * Subreddits matching a name, with their member counts (one small run).
+   * Used to pick real, active local subreddits; [] in mock mode or on failure.
+   */
+  async findSubreddits(query: string, limit = 10): Promise<SubredditInfo[]> {
+    if (this.apify.isMock) return []
+    const run = await this.apify.runActor(
+      REDDIT_ACTOR,
+      { search_type: 'subreddits', search_query: query, search_limit: limit },
+      limit,
+    )
+    return run.items.map(normalizeSubredditItem).filter((s): s is SubredditInfo => s !== null)
+  }
 
   async search(keywords: string[], subreddits: string[], limit: number): Promise<FetchedPost[]> {
     let items: Record<string, any>[]

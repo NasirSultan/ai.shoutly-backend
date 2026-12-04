@@ -36,8 +36,10 @@ For each post decide "classification":
 
 "relevance" 0-100: how well what the author needs matches the SEARCH TOPIC given with the posts (the kind of work the seller offers). Judge the need, not shared words: someone looking for a VoIP provider is 0-10 for a web development topic even if they mention a website. Same kind of work = 70-100. Adjacent work the seller could plausibly take on = 40-69.
 
+"city", "state", "country": where the author (or the work they need done) is, read from the post text, the subreddit or the group name (r/kolkata means Kolkata, West Bengal, India; a group "Austin Small Business Owners" means Austin, Texas, United States). Use common English names ("Kolkata", not "Calcutta"; "West Bengal"; "India"). Fill in the state and country you can infer from a well-known city. Use null for anything there is no clue for; never guess from the language alone. Online-only or worldwide posts are all null.
+
 Reply with ONLY a JSON object, no markdown, exactly this shape, one result per post in the same order:
-{"results":[{"id":"p1","classification":"genuine_lead","intentScore":75,"relevance":80,"sentiment":"neutral","sentimentReason":"...","summary":"...","need":"..."}]}`
+{"results":[{"id":"p1","classification":"genuine_lead","intentScore":75,"relevance":80,"sentiment":"neutral","sentimentReason":"...","summary":"...","need":"...","city":"Kolkata","state":"West Bengal","country":"India"}]}`
 
 const nullableText = z.preprocess(
   (v) => (v === undefined || v === '' ? null : typeof v === 'string' || v === null ? v : JSON.stringify(v)),
@@ -58,7 +60,16 @@ const ResultSchema = z.object({
   sentimentReason: nullableText.catch(null),
   summary: nullableText.catch(null),
   need: nullableText.catch(null),
+  city: nullableText.catch(null),
+  state: nullableText.catch(null),
+  country: nullableText.catch(null),
 })
+
+/** Keeps a place name short and drops "null"/"unknown" style answers. */
+function placeOrNull(value: string | null): string | null {
+  const v = value?.trim().replace(/\s+/g, ' ').slice(0, 80)
+  return v && !/^(null|none|unknown|n\/a|online|worldwide|remote)$/i.test(v) ? v : null
+}
 
 /** Stops a post from closing its own <post> tag and injecting text outside it. */
 export function escapePostText(text: string): string {
@@ -117,6 +128,9 @@ export function parseClassifierReply(text: string, count: number): Map<number, P
       sentimentReason: r.data.sentimentReason,
       summary: r.data.summary,
       need: isLead ? r.data.need : null,
+      placeCity: placeOrNull(r.data.city),
+      placeState: placeOrNull(r.data.state),
+      placeCountry: placeOrNull(r.data.country),
       relevance: Math.round(r.data.relevance),
     })
   }

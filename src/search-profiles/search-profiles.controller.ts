@@ -1,7 +1,8 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards, ValidationPipe } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Req, UseGuards, ValidationPipe } from '@nestjs/common'
 import { AuthGuard } from '../common/guards/auth.guard'
 import { SearchProfilesService } from './search-profiles.service'
 import { CreateSearchProfileDto, UpdateSearchProfileDto } from './dto/search-profile.dto'
+import { SetLocationDto } from './dto/set-location.dto'
 
 // Lead Finder search profiles. The user always comes from the token (AuthGuard),
 // so users can only see and change their own profiles.
@@ -22,6 +23,12 @@ export class SearchProfilesController {
   @Get('auto')
   auto(@Req() req) {
     return this.searchProfilesService.syncAutoProfile(req.user)
+  }
+
+  // Where the business is and how far it serves (location-aware leads). Before ':id' too.
+  @Put('auto/location')
+  setLocation(@Req() req, @Body(new ValidationPipe({ whitelist: true })) dto: SetLocationDto) {
+    return this.searchProfilesService.setLocation(req.user, dto)
   }
 
   @Post()
