@@ -27,6 +27,8 @@ export interface PostClassification {
   sentimentReason: string | null
   summary: string | null
   need: string | null
+  /** The author asks for the thing itself, not only for advice or a comparison */
+  directRequest: boolean
 }
 
 /** Classification of the post itself plus its relevance to the search topic. */
