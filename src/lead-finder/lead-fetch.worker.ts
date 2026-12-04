@@ -126,6 +126,15 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           data: { lastSeenAt: now },
         })
       }
+      // Posts saved before this check existed get its result now.
+      for (const directRequest of [true, false]) {
+        const ids = [...analysed].filter(([, a]) => a.directRequest === directRequest).map(([id]) => id)
+        if (!existing.length || !ids.length) continue
+        await tx.socialRawPost.updateMany({
+          where: { id: { in: existing.map((p) => p.id) }, externalId: { in: ids }, directRequest: null },
+          data: { directRequest },
+        })
+      }
       if (rows.length) await tx.socialRawPost.createMany({ data: rows, skipDuplicates: true })
 
       await tx.leadPool.upsert({

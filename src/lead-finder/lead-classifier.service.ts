@@ -35,10 +35,12 @@ For each post decide "classification":
 
 "summary": one sentence on what the post is about. "need": what they want done, in under 12 words, or null when it is not a lead.
 
+"directRequest" true/false: true only when the author says they themselves (or their business) want, need or are looking to get, join, enrol in, buy or hire something, e.g. "I want PMP certification", "looking for AWS training, where can I join?", "need a web developer". False when they only compare options, ask which is better, ask for study tips, opinions or advice, are just considering it, already have it, look for free material, sell something, or announce something. It does not change the other fields.
+
 "relevance" 0-100: how well what the author needs matches the SEARCH TOPIC given with the posts (the kind of work the seller offers). Judge the need, not shared words: someone looking for a VoIP provider is 0-10 for a web development topic even if they mention a website. Same kind of work = 70-100. Adjacent work the seller could plausibly take on = 40-69.
 
 Reply with ONLY a JSON object, no markdown, exactly this shape, one result per post in the same order:
-{"results":[{"id":"p1","classification":"genuine_lead","intentScore":75,"relevance":80,"sentiment":"neutral","sentimentReason":"...","summary":"...","need":"..."}]}`
+{"results":[{"id":"p1","classification":"genuine_lead","intentScore":75,"relevance":80,"sentiment":"neutral","sentimentReason":"...","summary":"...","need":"...","directRequest":true}]}`
 
 const nullableText = z.preprocess(
   (v) => (v === undefined || v === '' ? null : typeof v === 'string' || v === null ? v : JSON.stringify(v)),
@@ -59,6 +61,7 @@ const ResultSchema = z.object({
   sentimentReason: nullableText.catch(null),
   summary: nullableText.catch(null),
   need: nullableText.catch(null),
+  directRequest: z.preprocess((v) => v === true || v === 'true', z.boolean()),
 })
 
 /** Stops a post from closing its own <post> tag and injecting text outside it. */
@@ -117,6 +120,7 @@ export function parseClassifierReply(text: string, count: number): Map<number, P
       sentimentReason: r.data.sentimentReason,
       summary: r.data.summary,
       need: isLead ? r.data.need : null,
+      directRequest: r.data.directRequest,
       relevance: Math.round(r.data.relevance),
     })
   }

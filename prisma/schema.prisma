@@ -972,6 +972,8 @@ model SearchProfile {
   /// The user's own Website Analysis keywords: what they sell. Posts are
   /// scored against these; `keywords` (what is searched) adds buyer phrases.
   topicKeywords String[]    @default([])
+  /// Only posts whose author directly asks for the thing (directRequest)
+  strict     Boolean        @default(false)
   createdAt  DateTime       @default(now())
   updatedAt  DateTime       @updatedAt
 
@@ -1017,6 +1019,8 @@ model SocialRawPost {
   summary         String?
   /// What they need, in a few words (null when not a lead)
   need            String?
+  /// Author says they want to get, join, buy or hire it (null: not checked yet)
+  directRequest   Boolean?
   fetchedAt       DateTime           @default(now())
   lastSeenAt      DateTime           @default(now())
 

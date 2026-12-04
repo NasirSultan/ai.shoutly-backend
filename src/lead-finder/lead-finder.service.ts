@@ -321,8 +321,10 @@ export class LeadFinderService {
     const posts = await prisma.socialRawPost.findMany({
       where: {
         poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
-        classification: 'GENUINE_LEAD',
-        intentScore: { gte: minScore },
+        // Strict: a direct request counts even without buying details; nothing else does.
+        ...(profile.strict
+          ? { directRequest: true, classification: { not: 'TANGENTIAL_MENTION' as const } }
+          : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
       },
       select,
     })
@@ -336,7 +338,7 @@ export class LeadFinderService {
     // Fewer than `minLeads` open leads: top up with the best genuine leads
     // that missed the score thresholds (shown as "lower match" in the list).
     const open = await prisma.finderLead.count({ where: { userId, status: { not: 'DISMISSED' } } })
-    if (open < minLeads && added < room) {
+    if (!profile.strict && open < minLeads && added < room) {
       const ownedKeys = await this.ownedKeys(userId)
       const candidates = await prisma.socialRawPost.findMany({
         where: {

@@ -56,6 +56,14 @@ describe('lead limit and team picks', () => {
     expect(leads).not.toContain('k100')
   })
 
+  it('strict profiles take only direct requests and no weaker top-up', async () => {
+    db.socialRawPost.findMany.mockClear()
+    db.socialRawPost.findMany.mockResolvedValue([])
+    await service.attachPoolToUser({ id: 'u1' }, { ...profile, strict: true }, 'q')
+    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(1)
+    expect(db.socialRawPost.findMany.mock.calls[0][0].where).toMatchObject({ directRequest: true })
+  })
+
   it('matches whole words only', () => {
     expect(matchesTopic(['pmp'], ['best PMP course'])).toBe(true)
     expect(matchesTopic(['pmp'], ['pmpx course'])).toBe(false)
