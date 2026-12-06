@@ -1038,7 +1038,7 @@ model SocialRawPost {
   postedAt        DateTime?
   platformScore   Int                @default(0)
   commentCount    Int                @default(0)
-  /// Same author + same title: used to show cross-posts as one lead
+  /// Same author + same text without contact details: cross-posts become one lead
   dedupeKey       String
   classification  LeadClassification
   /// 0-100: how clearly the poster wants to buy or hire
@@ -1055,6 +1055,12 @@ model SocialRawPost {
   placeCountry    String?
   /// Author says they want to get, join, buy or hire it (null: not checked yet)
   directRequest   Boolean?
+  /// The AI thinks this post is spam or a scam (contact number only, fees, easy money)
+  aiSpam          Boolean            @default(false)
+  /// Possible spam, for every copy of the post (same dedupeKey): REPOSTED_DIFFERENT_CONTACTS
+  /// (same text, a different phone/link on each copy) or AI_FLAGGED. Null = not spam.
+  /// Hidden from the lead list by default. See src/lead-finder/spam.ts.
+  spamReason      String?
   fetchedAt       DateTime           @default(now())
   lastSeenAt      DateTime           @default(now())
 
@@ -1064,6 +1070,7 @@ model SocialRawPost {
 
   @@unique([platform, externalId])
   @@index([fetchedAt])
+  @@index([dedupeKey])
   @@map("lead_finder_raw_posts")
 }
 

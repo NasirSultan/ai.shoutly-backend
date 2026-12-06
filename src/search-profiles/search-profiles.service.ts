@@ -276,6 +276,13 @@ export class SearchProfilesService {
         (k) => JSON.stringify(existing[k]) === JSON.stringify(data[k]),
       )
       const profile = unchanged ? existing : await prisma.searchProfile.update({ where: { id: existing.id }, data })
+      if (!sameTopic) {
+        // New keywords mean a different kind of buyer: open leads found for the
+        // old keywords would show up as wrong leads. Leads the user replied to
+        // or dismissed stay (dismissed ones also keep the post from coming back).
+        const cleared = await prisma.finderLead.deleteMany({ where: { userId: user.id, status: 'NEW' } })
+        if (cleared.count) this.logger.log(`Keywords changed for user ${user.id}: cleared ${cleared.count} open leads`)
+      }
       return this.toAutoState(profile, missing, limits)
     }
 
@@ -560,7 +567,7 @@ Return ONLY a JSON object:
   "subreddits": ["4-6 real, active subreddit names (no r/ prefix) where people post requests to hire this kind of work, e.g. forhire, smallbusiness"],
   "exclusions": ["3-6 specific phrases that only appear in posts to skip (people selling their own services or looking for a job), e.g. \\"[for hire]\\", \\"looking for work\\", \\"open to work\\". Never common single words like \\"free\\" or \\"cheap\\", which also appear in real buyers' posts"]
 }
-Rules: phrases in plain lowercase English, each under 6 words. Never include the business's own name.`
+Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds posts containing every word, so long sentences find nothing. Never include the business's own name.`
 
     let raw: string
     try {

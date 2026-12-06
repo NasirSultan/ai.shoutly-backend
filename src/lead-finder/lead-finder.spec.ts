@@ -1,6 +1,6 @@
 import { buildDedupeKey, buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { buildPostsBlock, parseClassifierReply } from './lead-classifier.service'
-import { buildRedditSearchQuery, normalizeRedditItem } from './sources/reddit.source'
+import { buildRedditSearchQuery, normalizeRedditItem, toSearchTerm } from './sources/reddit.source'
 import { FACEBOOK_ACTORS } from './sources/facebook.source'
 import { matchesExclusion } from './lead-finder.service'
 import { buildReplyMessage, tidyReply } from './lead-reply.service'
@@ -70,6 +70,16 @@ describe('classifier parsing', () => {
 describe('reddit source', () => {
   it('builds an OR query', () => {
     expect(buildRedditSearchQuery(['need a website', 'wordpress'])).toBe('(need a website) OR wordpress')
+  })
+
+  it('turns client keywords into short terms Reddit can match', () => {
+    expect(toSearchTerm('Search Engine Optimization (SEO)')).toBe('Search Engine Optimization')
+    expect(toSearchTerm('Facebook & Instagram Ads')).toBe('Facebook Instagram Ads')
+    expect(toSearchTerm('Looking for PMP Certificate Course')).toBe('PMP Certificate Course')
+    expect(toSearchTerm('Looking to join PMP Certification')).toBe('PMP Certification')
+    expect(toSearchTerm('looking for seo agency')).toBe('seo agency')
+    expect(toSearchTerm('need a developer')).toBe('need a developer')
+    expect(buildRedditSearchQuery(['Local SEO', 'local seo'])).toBe('(local seo)')
   })
 
   it('skips locked and NSFW posts and builds full URLs', () => {

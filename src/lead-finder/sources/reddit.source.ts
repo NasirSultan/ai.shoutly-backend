@@ -6,11 +6,38 @@ import { FetchedPost } from '../lead-finder.types'
 // Swap for Reddit's official API here if API access is approved later.
 export const REDDIT_ACTOR = 'red_crawler/reddit-search'
 
+// Reddit only returns posts containing every word, so a long phrase like
+// "Looking for PMP Certificate Course" matches nothing and Reddit answers with
+// unrelated posts. Intent words are the AI's job, not the search's.
+const LEADING_INTENT = /^(i am |i'm |we are |we're )?(looking (for|to join|to hire|to buy)|want(ing)? to (join|buy|hire|learn)|need(ing)?( an?| the)?|hiring|hire|join|buy)\s+/i
+
+/**
+ * A client keyword as Reddit can search it: no brackets ("Search Engine
+ * Optimization (SEO)" -> "Search Engine Optimization"), no "&", leading
+ * intent words removed ("Looking to join PMP Certification" -> "PMP
+ * Certification") unless that leaves one word ("need a developer" stays), at
+ * most 4 words.
+ */
+export function toSearchTerm(keyword: string): string {
+  const plain = keyword
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[()"]/g, ' ')
+    .replace(/\s*&\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  let k = plain
+  let prev = ''
+  while (prev !== k) {
+    prev = k
+    k = k.replace(LEADING_INTENT, '').trim()
+  }
+  const words = (k.split(' ').filter(Boolean).length >= 2 ? k : plain).split(' ').filter(Boolean)
+  return words.slice(0, 4).join(' ')
+}
+
 /** (need a developer) OR (hire app developer): Reddit search accepts OR and grouping. */
 export function buildRedditSearchQuery(keywords: string[]): string {
-  return keywords
-    .map((k) => k.trim().replace(/[()"]/g, ''))
-    .filter(Boolean)
+  return [...new Set(keywords.map(toSearchTerm).filter(Boolean).map((k) => k.toLowerCase()))]
     .map((k) => (k.includes(' ') ? `(${k})` : k))
     .join(' OR ')
 }

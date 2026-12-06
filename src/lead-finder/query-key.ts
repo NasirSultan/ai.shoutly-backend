@@ -1,5 +1,6 @@
 import { createHash } from 'crypto'
 import { LeadPlatform } from '@prisma/client'
+import { stripContacts } from './spam'
 
 /** Lowercase, trim, collapse spaces, drop a leading r/, de-duplicate and sort. */
 export function normalizeTerms(terms: string[] | undefined | null): string[] {
@@ -64,6 +65,8 @@ export function queryKeyFromJobId(jobId: string): string {
 
 /**
  * Same author posting the same request in several places becomes one lead.
+ * Contact details are left out, so copies that differ only in the phone
+ * number or link (a spam pattern, see spam.ts) are one lead too.
  * Without an author we can't tell, so the post is its own key.
  */
 export function buildDedupeKey(
@@ -75,6 +78,6 @@ export function buildDedupeKey(
 ): string {
   const who = author?.trim().toLowerCase()
   if (!who) return `${platform}|id|${externalId}`
-  const what = (title || body).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)
+  const what = stripContacts(title || body).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)
   return `${platform}|${createHash('sha1').update(`${who}|${what}`).digest('hex')}`
 }

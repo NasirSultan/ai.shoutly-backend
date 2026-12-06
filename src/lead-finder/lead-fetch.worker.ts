@@ -8,6 +8,7 @@ import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { FetchedPost, LeadFetchJobData, LeadFetchJobResult, PostAnalysis, leadFinderConfig } from './lead-finder.types'
 import { buildDedupeKey } from './query-key'
+import { refreshSpamGroups } from './spam-groups'
 import { FacebookSource } from './sources/facebook.source'
 import { RedditSource } from './sources/reddit.source'
 
@@ -98,7 +99,12 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
 
     const existing = await prisma.socialRawPost.findMany({
       where: { platform, externalId: { in: externalIds } },
-      select: { id: true, externalId: true, poolLinks: { where: { queryKey }, select: { queryKey: true } } },
+      select: {
+        id: true,
+        externalId: true,
+        dedupeKey: true,
+        poolLinks: { where: { queryKey }, select: { queryKey: true } },
+      },
     })
     const known = new Set(existing.map((p) => p.externalId))
     const linkedToQuery = new Set(existing.filter((p) => p.poolLinks.length).map((p) => p.externalId))
@@ -159,6 +165,14 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           data: { directRequest },
         })
       }
+      // The AI flags spam it sees now on posts stored earlier too (never unflags).
+      const spamIds = [...analysed].filter(([, a]) => a.aiSpam).map(([id]) => id)
+      if (existing.length && spamIds.length) {
+        await tx.socialRawPost.updateMany({
+          where: { id: { in: existing.map((p) => p.id) }, externalId: { in: spamIds }, aiSpam: false },
+          data: { aiSpam: true },
+        })
+      }
       if (rows.length) await tx.socialRawPost.createMany({ data: rows, skipDuplicates: true })
 
       await tx.leadPool.upsert({
@@ -186,6 +200,15 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
         })
       }
     }, TX_OPTIONS)
+
+    // Before any lead is made from these posts: copies of the same text with a
+    // different phone number (here or stored earlier) mark the group as spam.
+    // Not fatal: without it the posts are only shown as normal leads.
+    try {
+      await refreshSpamGroups([...rows.map((r) => r.dedupeKey), ...existing.map((p) => p.dedupeKey)])
+    } catch (err) {
+      this.logger.error(`Spam check for ${queryKey} failed: ${(err as Error).message}`)
+    }
 
     const result = {
       fetched: fetched.length,

@@ -25,6 +25,11 @@ export class ListLeadsDto {
   @IsIn(['nearby', 'state', 'country', 'unknown', 'all'])
   location?: LocationFilter
 
+  /** hide (default): leave possible spam out; only: show only possible spam */
+  @IsOptional()
+  @IsIn(['hide', 'only'])
+  spam?: 'hide' | 'only'
+
   @IsOptional()
   @IsIn(['newest', 'score', 'nearest'])
   sort?: 'newest' | 'score' | 'nearest'
