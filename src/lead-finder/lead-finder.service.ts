@@ -1,20 +1,24 @@
 import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common'
-import { FinderLeadStatus, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
+import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { readDailySearch, recordDailySearch, setPendingSearch, takePendingSearch } from './daily-search'
+import { readDailySearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
 import { LeadFetchQueue } from './lead-fetch.queue'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
 import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
+import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
+import { copyCounts } from './spam-groups'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 
 type AuthUser = LeadFinderUser
 
 /** Longer than the slowest expected fetch (Apify run + AI), so the lock can't expire mid-fetch. */
 const LOCK_TTL_SECONDS = 600
+// Possible spam leads added per search (hidden view, outside the daily limit)
+const MAX_SPAM_LEADS_PER_SEARCH = 5
 
 export interface PlatformFetchState {
   platform: LeadPlatform
@@ -82,6 +86,7 @@ export class LeadFinderService {
               keywords: profile.keywords,
               subreddits: platform === 'REDDIT' ? profile.subreddits : [],
               topicKeywords: profile.topicKeywords,
+              ...this.localJobData(profile, platform),
               lockToken: token,
             },
             jobId,
@@ -148,13 +153,16 @@ export class LeadFinderService {
     if (state === 'completed' || state === 'missing') {
       const pool = await prisma.leadPool.findUnique({ where: { queryKey } })
       if (pool) {
-        const added = await this.attachPoolToUser(user, profile, queryKey)
+        const stats = { heldBack: 0 }
+        const added = await this.attachPoolToUser(user, profile, queryKey, stats)
         return {
           jobId,
           platform,
           state: 'completed' as const,
           result: job?.returnvalue ?? null,
           leadsAdded: added,
+          // Buyers found but held for a later day by the daily limit.
+          leadsHeldBack: stats.heldBack,
           lastFetchedAt: pool.fetchedAt.toISOString(),
           // The search succeeded: today's search is now used.
           searchedAt: await recordDailySearch(this.redis, user.id),
@@ -188,20 +196,29 @@ export class LeadFinderService {
     const { staleDays, minScore, minRelevance } = leadFinderConfig()
     const staleBefore = new Date(Date.now() - staleDays * 86_400_000)
 
+    const locationMatches = matchesForFilter(q.location)
     const rawPost: Prisma.SocialRawPostWhereInput = {}
     if (q.platform) rawPost.platform = q.platform
     if (q.sentiment) rawPost.sentiment = q.sentiment
 
+    // Possible spam is hidden unless asked for; every count below follows it.
+    const spamFilter: Prisma.SocialRawPostWhereInput = { spamReason: q.spam === 'only' ? { not: null } : null }
     const where: Prisma.FinderLeadWhereInput = {
       userId: user.id,
       ...(q.status ? { status: q.status } : {}),
       ...(q.profileId ? { profiles: { some: { profileId: q.profileId } } } : {}),
-      ...(Object.keys(rawPost).length ? { rawPost } : {}),
+      rawPost: { ...rawPost, ...spamFilter },
+      ...(locationMatches ? { locationMatch: { in: locationMatches } } : {}),
     }
+    const newest: Prisma.FinderLeadOrderByWithRelationInput[] = [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
     const orderBy: Prisma.FinderLeadOrderByWithRelationInput[] =
-      q.sort === 'score' ? [{ score: 'desc' }, { createdAt: 'desc' }] : [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
+      q.sort === 'score'
+        ? [{ score: 'desc' }, { createdAt: 'desc' }]
+        : q.sort === 'nearest'
+          ? [{ locationMatch: 'asc' }, ...newest] // enum is declared closest-first
+          : newest
 
-    const [leads, total, counts] = await Promise.all([
+    const [leads, total, counts, byLocation, spamCount] = await Promise.all([
       prisma.finderLead.findMany({
         where,
         orderBy,
@@ -219,7 +236,18 @@ export class LeadFinderService {
         where: { ...where, status: undefined },
         _count: { _all: true },
       }),
+      // Location tab counts ignore the location filter, like the status tabs.
+      prisma.finderLead.groupBy({
+        by: ['locationMatch'],
+        where: { ...where, locationMatch: undefined },
+        _count: { _all: true },
+      }),
+      // For the "N hidden as possible spam" link: same filters, spam only.
+      prisma.finderLead.count({ where: { ...where, rawPost: { ...rawPost, spamReason: { not: null } } } }),
     ])
+    const copies = await copyCounts(leads.map((l) => l.rawPost.dedupeKey))
+    const locationCounts = { NEARBY: 0, STATE: 0, COUNTRY: 0, UNKNOWN: 0, OUTSIDE: 0 } as Record<LeadLocationMatch, number>
+    byLocation.forEach((c) => (locationCounts[c.locationMatch] = c._count._all))
 
     const picks = await prisma.leadTeamPick.findMany({
       where: { userId: user.id, rawPostId: { in: leads.map((l) => l.rawPostId) } },
@@ -238,6 +266,8 @@ export class LeadFinderService {
       pageSize,
       total,
       statusCounts,
+      locationCounts,
+      spamCount,
       leads: leads.map((l) => ({
         id: l.id,
         status: l.status,
@@ -252,7 +282,17 @@ export class LeadFinderService {
         lowerMatch: !isTeamPick(l) && (l.score < minScore || l.relevance < minRelevance),
         reply: l.reply,
         replyGeneratedAt: l.replyGeneratedAt,
+        // Possible spam: why (REPOSTED_DIFFERENT_CONTACTS / AI_FLAGGED), null when not
+        spam: l.rawPost.spamReason ? { reason: l.rawPost.spamReason } : null,
+        // Same text posted more than once by this author (merged into this lead)
+        copies: copies.get(l.rawPost.dedupeKey) ?? { posts: 1, places: 1 },
         profiles: l.profiles.map((p) => p.profile),
+        location: {
+          match: l.locationMatch,
+          city: l.rawPost.placeCity,
+          state: l.rawPost.placeState,
+          country: l.rawPost.placeCountry,
+        },
         post: {
           platform: l.rawPost.platform,
           source: l.rawPost.source,
@@ -297,42 +337,45 @@ export class LeadFinderService {
    * leads are never reset (status stays Replied/Dismissed), and cross-posts
    * collapse into one lead through the (userId, dedupeKey) unique key.
    */
-  private async attachPoolToUser(user: AuthUser, profile: SearchProfile, queryKey: string): Promise<number> {
+  /** `stats.heldBack`: buyers found but not added because today's limit was reached (they come in a later search). */
+  private async attachPoolToUser(
+    user: AuthUser,
+    profile: SearchProfile,
+    queryKey: string,
+    stats?: { heldBack: number },
+  ): Promise<number> {
     const userId = user.id
     const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
     const today = new Date()
     today.setUTCHours(0, 0, 0, 0)
     // One search a day, so "new today" is "new in this search" (both platforms together).
-    const newToday = await prisma.finderLead.count({ where: { userId, createdAt: { gte: today } } })
-    const room = user.role === 'SUPERADMIN' ? Infinity : Math.max(maxNewLeads - newToday, 0)
+    // Possible spam doesn't use up the user's leads for the day.
+    const newToday = await prisma.finderLead.count({
+      where: { userId, createdAt: { gte: today }, rawPost: { spamReason: null } },
+    })
+    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the 10-a-day cap too.
+    const room = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : Math.max(maxNewLeads - newToday, 0)
     let added = await this.attachTeamPicks(userId, profile, room)
-    const select = {
-      id: true,
-      dedupeKey: true,
-      intentScore: true,
-      title: true,
-      body: true,
-      poolLinks: { where: { queryKey }, select: { relevance: true } },
-    } satisfies Prisma.SocialRawPostSelect
+    const select = rankedPostSelect(queryKey)
     const exclusions = normalizeTerms(profile.exclusions)
     const notExcluded = (p: { title: string | null; body: string }) =>
       !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions)
 
-    const posts = await prisma.socialRawPost.findMany({
-      where: {
-        poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
-        // Strict: a direct request counts even without buying details; nothing else does.
-        ...(profile.strict
-          ? { directRequest: true, classification: { not: 'TANGENTIAL_MENTION' as const } }
-          : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
-      },
-      select,
-    })
+    const leadPosts: Prisma.SocialRawPostWhereInput = {
+      poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
+      // Strict: a direct request counts even without buying details; nothing else does.
+      ...(profile.strict
+        ? { directRequest: true, classification: { not: 'TANGENTIAL_MENTION' as const } }
+        : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
+    }
+    const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
     const ownedBefore = await this.ownedKeys(userId)
     const kept = posts.filter(notExcluded)
     // Posts the user already has take no room, they only get linked to this profile.
     const known = kept.filter((p) => ownedBefore.has(p.dedupeKey))
-    const best = uniqueByKey(kept.filter((p) => !ownedBefore.has(p.dedupeKey)).sort(byMatch)).slice(0, room - added)
+    const fresh = uniqueByKey(kept.filter((p) => !ownedBefore.has(p.dedupeKey)).sort(byMatch))
+    const best = fresh.slice(0, Math.max(room - added, 0))
+    if (stats) stats.heldBack = fresh.length - best.length
     added += await this.createLeads(userId, profile.id, [...known, ...best])
 
     // Fewer than `minLeads` open leads: top up with the best genuine leads
@@ -344,6 +387,7 @@ export class LeadFinderService {
         where: {
           poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
           classification: 'GENUINE_LEAD',
+          spamReason: null,
         },
         select,
       })
@@ -353,7 +397,30 @@ export class LeadFinderService {
       const unique = uniqueByKey(fill).slice(0, Math.min(minLeads - open, room - added))
       added += await this.createLeads(userId, profile.id, unique)
     }
+    // Possible spam that would otherwise be a lead goes to the hidden
+    // "possible spam" view, outside the daily limit and the "N new" count.
+    const spamAdded = await this.attachPossibleSpam(userId, profile.id, leadPosts, select, notExcluded)
+
+    // New leads start as UNKNOWN; place them against the business location
+    // (no location set: UNKNOWN is already right).
+    if (added + spamAdded > 0 && readPlaceNames(profile.placeNames)) {
+      await recomputeLocationMatches(userId, profile.placeNames)
+    }
     return added
+  }
+
+  private async attachPossibleSpam(
+    userId: string,
+    profileId: string,
+    leadPosts: Prisma.SocialRawPostWhereInput,
+    select: ReturnType<typeof rankedPostSelect>,
+    notExcluded: (p: { title: string | null; body: string }) => boolean,
+  ): Promise<number> {
+    const spam = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: { not: null } }, select })
+    if (!spam.length) return 0
+    const owned = await this.ownedKeys(userId)
+    const fresh = uniqueByKey(spam.filter((p) => !owned.has(p.dedupeKey) && notExcluded(p)).sort(byMatch))
+    return this.createLeads(userId, profileId, fresh.slice(0, MAX_SPAM_LEADS_PER_SEARCH))
   }
 
   private async ownedKeys(userId: string): Promise<Set<string>> {
@@ -467,7 +534,21 @@ export class LeadFinderService {
   }
 
   private queryKeyFor(profile: SearchProfile, platform: LeadPlatform) {
-    return buildQueryKey(platform, profile.keywords, profile.subreddits, profile.topicKeywords)
+    return buildQueryKey(
+      platform,
+      profile.keywords,
+      profile.subreddits,
+      profile.topicKeywords,
+      localSearchPlan(profile),
+    )
+  }
+
+  /** The location-aware part of a fetch job, only for the platform it applies to. */
+  private localJobData(profile: SearchProfile, platform: LeadPlatform) {
+    const plan = localSearchPlan(profile)
+    return platform === 'REDDIT'
+      ? { localSubreddits: plan.subreddits }
+      : { localFacebookQueries: plan.facebookQueries }
   }
 }
 
@@ -497,6 +578,18 @@ function byMatch(a: RankedPost, b: RankedPost): number {
 interface RankedPost {
   intentScore: number
   poolLinks: { relevance: number }[]
+}
+
+/** The post fields used to rank and create leads from one query's posts. */
+function rankedPostSelect(queryKey: string) {
+  return {
+    id: true,
+    dedupeKey: true,
+    intentScore: true,
+    title: true,
+    body: true,
+    poolLinks: { where: { queryKey }, select: { relevance: true } },
+  } satisfies Prisma.SocialRawPostSelect
 }
 
 /** Cross-posts share a dedupeKey: keeps the first per key so counts are right. */

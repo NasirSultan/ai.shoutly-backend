@@ -22,6 +22,8 @@ const SYSTEM_PROMPT = `You write a reply that a business owner will post, under 
 
 Write as the business, in the first person ("I" or "we"), using only the facts given about the business. Never invent prices, timelines, guarantees, past clients, awards or credentials.
 
+Offer only what is in the business's Services list, and only the services that match this person's need. Never claim the business offers anything not listed (no other courses, certifications, tools or services), even if the post asks about them. If no business name is given, don't make one up: just say "we".
+
 The reply must:
 - Respond to what this person actually asked for or is struggling with, using a detail from their post, so it clearly isn't a copy-paste.
 - Be helpful first: give one concrete, useful tip or question about their situation before mentioning the business.
@@ -70,7 +72,7 @@ export function buildReplyMessage(c: ReplyContext): string {
   const b = c.business
   const businessLines = [
     b.name ? `Name: ${b.name}` : null,
-    b.summary ? `What it does: ${b.summary}` : null,
+    b.summary ? `Background (context only; offer nothing from here that is not in Services): ${b.summary}` : null,
     b.offers.length ? `Services: ${b.offers.join('; ')}` : null,
     b.website && c.platform !== 'REDDIT' ? `Website: ${b.website}` : null,
   ].filter(Boolean)
@@ -118,12 +120,6 @@ export class LeadReplyService {
     })
     if (!lead) throw new NotFoundException('Lead not found')
 
-    if (lead.reply && !regenerate) {
-      return { leadId: lead.id, reply: lead.reply, generatedAt: lead.replyGeneratedAt, cached: true }
-    }
-
-    await this.limits.takeReplyGeneration(user.id)
-
     // The profile that matched this lead, else the user's automatic profile.
     const [owner, profile] = await Promise.all([
       prisma.user.findUnique({ where: { id: user.id }, select: { name: true, brandName: true, website: true } }),
@@ -131,6 +127,14 @@ export class LeadReplyService {
         ? Promise.resolve(lead.profiles[0].profile)
         : prisma.searchProfile.findFirst({ where: { userId: user.id, auto: true } }),
     ])
+    // Shown above the reply, so a wrong business name or summary is caught before posting.
+    const replyingAs = owner?.brandName?.trim() || owner?.name?.trim() || null
+
+    if (lead.reply && !regenerate) {
+      return { leadId: lead.id, reply: lead.reply, generatedAt: lead.replyGeneratedAt, cached: true, replyingAs }
+    }
+
+    await this.limits.takeReplyGeneration(user.id)
 
     const message = buildReplyMessage({
       platform: lead.rawPost.platform,
@@ -150,7 +154,7 @@ export class LeadReplyService {
     const reply = await this.generate(user.id, lead.id, message)
     const generatedAt = new Date()
     await prisma.finderLead.update({ where: { id: lead.id }, data: { reply, replyGeneratedAt: generatedAt } })
-    return { leadId: lead.id, reply, generatedAt, cached: false }
+    return { leadId: lead.id, reply, generatedAt, cached: false, replyingAs }
   }
 
   private async generate(userId: string, leadId: string, message: string): Promise<string> {

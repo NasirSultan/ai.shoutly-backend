@@ -14,9 +14,11 @@ import { PostWorker } from './post.worker'
 import { OnboardingDripService } from './onboarding-drip.service'
 import { DailyPostSummaryService } from './daily-post-summary.service'
 import { BrevoModule } from '../brevo/brevo.module'
+
+import { backgroundJobsDisabled } from './background-jobs'
 @Module({
   imports: [
-    ScheduleModule.forRoot(),
+    ...(backgroundJobsDisabled() ? [] : [ScheduleModule.forRoot()]),
     RedisModule,
     LinkedInModule,
     YoutubeModule,

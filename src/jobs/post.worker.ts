@@ -134,6 +134,7 @@ import { TiktokService } from '../social-media/tiktok/tiktok.service'
 import { BlueskyService } from '../social-media/bluesky/bluesky.service'
 import { MonitoringService } from '../monitoring/monitoring.service'
 import { captureError } from '../monitoring/sentry'
+import { backgroundJobsDisabled } from './background-jobs'
 
 interface PublishJobData {
   calendarPostId: string
@@ -169,6 +170,10 @@ export class PostWorker implements OnModuleInit {
   }
 
   onModuleInit() {
+    if (backgroundJobsDisabled()) {
+      console.warn('[PostWorker] DISABLE_BACKGROUND_JOBS=true: not publishing posts from this process')
+      return
+    }
     try {
     this.worker = new Worker<PublishJobData>(
       'facebook-post', // Maintained for queue registration backward compatibility

@@ -16,6 +16,13 @@ export interface DailySearchState {
   searchesLeftToday: number | null
 }
 
+/**
+ * Local testing only: LEAD_FINDER_UNLIMITED_SEARCHES=true lifts the one search
+ * a day and the 10-new-leads-a-day cap for everyone on this server.
+ * Never set it in production.
+ */
+export const unlimitedSearches = () => process.env.LEAD_FINDER_UNLIMITED_SEARCHES === 'true'
+
 /** Fails open: if Redis is down the search is allowed rather than blocking everyone. */
 export async function readDailySearch(redis: RedisService, userId: string, isAdmin: boolean): Promise<DailySearchState> {
   let lastSearchedAt: string | null = null
@@ -25,7 +32,7 @@ export async function readDailySearch(redis: RedisService, userId: string, isAdm
   } catch {
     lastSearchedAt = null
   }
-  if (isAdmin) return { lastSearchedAt, searchesLeftToday: null }
+  if (isAdmin || unlimitedSearches()) return { lastSearchedAt, searchesLeftToday: null }
   const usedToday = !!lastSearchedAt && utcDay(new Date(lastSearchedAt)) === utcDay(new Date())
   return { lastSearchedAt, searchesLeftToday: usedToday ? 0 : 1 }
 }

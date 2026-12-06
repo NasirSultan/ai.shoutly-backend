@@ -15,10 +15,15 @@ const post = (n: number, relevance: number) => ({
 
 describe('lead limit and team picks', () => {
   let leads: string[]
+  // Posts marked possible spam, returned only to the spam query
+  let spamPosts: ReturnType<typeof post>[]
+  const isSpamQuery = (args: any) => args?.where?.spamReason?.not === null
   const service: any = new LeadFinderService({} as any, {} as any, {} as any)
   const attach = (role?: string) => service.attachPoolToUser({ id: 'u1', role }, profile, 'q')
 
   beforeEach(() => {
+    // A local .env may lift the daily cap for manual testing; these tests check the cap.
+    delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES
     leads = []
     db.finderLead.count.mockImplementation(async () => leads.length)
     db.finderLead.findMany.mockImplementation(async () => leads.map((k) => ({ dedupeKey: k, id: k })))
@@ -28,7 +33,9 @@ describe('lead limit and team picks', () => {
       return { count: fresh.length }
     })
     db.leadTeamPick.findMany.mockResolvedValue([])
-    db.socialRawPost.findMany.mockResolvedValue(Array.from({ length: 15 }, (_, i) => post(i, 60 + i)))
+    spamPosts = []
+    const normal = Array.from({ length: 15 }, (_, i) => post(i, 60 + i))
+    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? spamPosts : normal))
   })
 
   it('adds at most 10, best first, and nothing more from the second platform', async () => {
@@ -60,8 +67,27 @@ describe('lead limit and team picks', () => {
     db.socialRawPost.findMany.mockClear()
     db.socialRawPost.findMany.mockResolvedValue([])
     await service.attachPoolToUser({ id: 'u1' }, { ...profile, strict: true }, 'q')
-    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(1)
-    expect(db.socialRawPost.findMany.mock.calls[0][0].where).toMatchObject({ directRequest: true })
+    // The lead query and the possible-spam query, no weaker top-up
+    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(2)
+    expect(db.socialRawPost.findMany.mock.calls[0][0].where).toMatchObject({ directRequest: true, spamReason: null })
+    expect(db.socialRawPost.findMany.mock.calls[1][0].where).toMatchObject({ directRequest: true, spamReason: { not: null } })
+  })
+
+  it('keeps possible spam out of the 10 and adds at most 5 of it to the hidden view', async () => {
+    spamPosts = Array.from({ length: 8 }, (_, i) => post(200 + i, 90))
+    // The "N new" count is the real leads only.
+    expect(await attach()).toBe(10)
+    expect(leads.filter((k) => Number(k.slice(1)) >= 200)).toHaveLength(5)
+    // The daily count ignores possible spam.
+    const newToday = db.finderLead.count.mock.calls.find((c: any) => c[0]?.where?.createdAt)
+    expect(newToday[0].where.rawPost).toEqual({ spamReason: null })
+  })
+
+  it('never makes normal leads from possible spam', async () => {
+    await attach()
+    const leadQueries = db.socialRawPost.findMany.mock.calls.filter((c: any) => !isSpamQuery(c[0]))
+    expect(leadQueries.length).toBeGreaterThan(0)
+    leadQueries.forEach((c: any) => expect(c[0].where.spamReason).toBeNull())
   })
 
   it('matches whole words only', () => {

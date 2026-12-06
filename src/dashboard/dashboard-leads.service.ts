@@ -80,13 +80,16 @@ export class DashboardLeadsService {
             )
             FROM "lead_finder_leads" l
             JOIN "lead_finder_raw_posts" p ON p.id = l."rawPostId"
-            WHERE l."userId" = ${user.id}
+            -- Possible spam is hidden in Lead Finder, so it isn't counted here either.
+            WHERE l."userId" = ${user.id} AND p."spamReason" IS NULL
           ),
           'byDay', (
             SELECT coalesce(json_agg(d), '[]'::json) FROM (
-              SELECT date("createdAt")::text AS day, count(*) AS leads
-              FROM "lead_finder_leads"
-              WHERE "userId" = ${user.id} AND "createdAt" >= ${ts(weekStart)} AND "createdAt" < ${ts(weekEnd)}
+              SELECT date(l."createdAt")::text AS day, count(*) AS leads
+              FROM "lead_finder_leads" l
+              JOIN "lead_finder_raw_posts" p ON p.id = l."rawPostId"
+              WHERE l."userId" = ${user.id} AND p."spamReason" IS NULL
+                AND l."createdAt" >= ${ts(weekStart)} AND l."createdAt" < ${ts(weekEnd)}
               GROUP BY 1
             ) d
           )

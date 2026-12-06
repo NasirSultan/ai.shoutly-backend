@@ -8,6 +8,7 @@ import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { FetchedPost, LeadFetchJobData, LeadFetchJobResult, PostAnalysis, leadFinderConfig } from './lead-finder.types'
 import { buildDedupeKey } from './query-key'
+import { refreshSpamGroups } from './spam-groups'
 import { FacebookSource } from './sources/facebook.source'
 import { RedditSource } from './sources/reddit.source'
 
@@ -51,8 +52,9 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
 
   async process(job: Job<LeadFetchJobData, LeadFetchJobResult>): Promise<LeadFetchJobResult> {
     const { queryKey, platform, keywords, subreddits, topicKeywords, lockToken } = job.data
+    const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [] }
     try {
-      const fetched = dedupeById(await this.search(platform, keywords, subreddits))
+      const fetched = dedupeById(await this.search(platform, keywords, subreddits, local))
       const topic = topicKeywords?.length ? topicKeywords : keywords
       return await this.store(queryKey, platform, topic, fetched)
     } finally {
@@ -60,18 +62,31 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async search(platform: LeadFetchJobData['platform'], keywords: string[], subreddits: string[]) {
+  private async search(
+    platform: LeadFetchJobData['platform'],
+    keywords: string[],
+    subreddits: string[],
+    local: { subreddits: string[]; facebookQueries: string[] },
+  ) {
     const cfg = leadFinderConfig()
     const mock = process.env.APIFY_MOCK === 'true'
     if (platform === 'REDDIT') {
       if (!mock) await this.limits.takeApifyCall('REDDIT', 'reddit-search')
-      return this.reddit.search(keywords, subreddits, cfg.redditLimit)
+      const posts = await this.reddit.search(keywords, subreddits, cfg.redditLimit)
+      if (!local.subreddits.length) return posts
+      // Location-aware: the same phrases again, only in the local subreddits
+      // (r/kolkata, r/westbengal). One extra run.
+      if (!mock) await this.limits.takeApifyCall('REDDIT', 'reddit-search-local')
+      return [...(await this.reddit.search(keywords, local.subreddits, cfg.redditLocalLimit)), ...posts]
     }
+    // Location-aware: phrases with the place name go first, so the limited
+    // Facebook runs are spent on local posts.
+    const queries = [...new Set([...local.facebookQueries, ...keywords])]
     if (!mock) {
-      const runs = Math.min(keywords.length, cfg.facebookQueries)
+      const runs = Math.min(queries.length, cfg.facebookQueries)
       for (let i = 0; i < runs; i++) await this.limits.takeApifyCall('FACEBOOK', 'facebook-search')
     }
-    return this.facebook.search(keywords, cfg.facebookLimit, cfg.facebookQueries)
+    return this.facebook.search(queries, cfg.facebookLimit, cfg.facebookQueries)
   }
 
   private async store(
@@ -84,7 +99,12 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
 
     const existing = await prisma.socialRawPost.findMany({
       where: { platform, externalId: { in: externalIds } },
-      select: { id: true, externalId: true, poolLinks: { where: { queryKey }, select: { queryKey: true } } },
+      select: {
+        id: true,
+        externalId: true,
+        dedupeKey: true,
+        poolLinks: { where: { queryKey }, select: { queryKey: true } },
+      },
     })
     const known = new Set(existing.map((p) => p.externalId))
     const linkedToQuery = new Set(existing.filter((p) => p.poolLinks.length).map((p) => p.externalId))
@@ -125,6 +145,16 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
           where: { id: { in: existing.map((p) => p.id) } },
           data: { lastSeenAt: now },
         })
+        // Posts stored before location tagging get the place the AI just read,
+        // without overwriting a place already stored.
+        for (const post of existing) {
+          const a = analysed.get(post.externalId)
+          if (!a || (!a.placeCity && !a.placeState && !a.placeCountry)) continue
+          await tx.socialRawPost.updateMany({
+            where: { id: post.id, placeCity: null, placeState: null, placeCountry: null },
+            data: { placeCity: a.placeCity, placeState: a.placeState, placeCountry: a.placeCountry },
+          })
+        }
       }
       // Posts saved before this check existed get its result now.
       for (const directRequest of [true, false]) {
@@ -133,6 +163,14 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
         await tx.socialRawPost.updateMany({
           where: { id: { in: existing.map((p) => p.id) }, externalId: { in: ids }, directRequest: null },
           data: { directRequest },
+        })
+      }
+      // The AI flags spam it sees now on posts stored earlier too (never unflags).
+      const spamIds = [...analysed].filter(([, a]) => a.aiSpam).map(([id]) => id)
+      if (existing.length && spamIds.length) {
+        await tx.socialRawPost.updateMany({
+          where: { id: { in: existing.map((p) => p.id) }, externalId: { in: spamIds }, aiSpam: false },
+          data: { aiSpam: true },
         })
       }
       if (rows.length) await tx.socialRawPost.createMany({ data: rows, skipDuplicates: true })
@@ -162,6 +200,15 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
         })
       }
     }, TX_OPTIONS)
+
+    // Before any lead is made from these posts: copies of the same text with a
+    // different phone number (here or stored earlier) mark the group as spam.
+    // Not fatal: without it the posts are only shown as normal leads.
+    try {
+      await refreshSpamGroups([...rows.map((r) => r.dedupeKey), ...existing.map((p) => p.dedupeKey)])
+    } catch (err) {
+      this.logger.error(`Spam check for ${queryKey} failed: ${(err as Error).message}`)
+    }
 
     const result = {
       fetched: fetched.length,

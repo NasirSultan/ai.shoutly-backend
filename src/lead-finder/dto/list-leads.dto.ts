@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer'
 import { IsEnum, IsIn, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator'
 import { FinderLeadStatus, LeadPlatform, LeadSentiment } from '@prisma/client'
+import type { LocationFilter } from '../location'
 
 export class ListLeadsDto {
   @IsOptional()
@@ -19,9 +20,19 @@ export class ListLeadsDto {
   @IsUUID()
   profileId?: string
 
+  /** nearby / state / country: leads at least that close; unknown: no place found; all: no filter */
   @IsOptional()
-  @IsIn(['newest', 'score'])
-  sort?: 'newest' | 'score'
+  @IsIn(['nearby', 'state', 'country', 'unknown', 'all'])
+  location?: LocationFilter
+
+  /** hide (default): leave possible spam out; only: show only possible spam */
+  @IsOptional()
+  @IsIn(['hide', 'only'])
+  spam?: 'hide' | 'only'
+
+  @IsOptional()
+  @IsIn(['newest', 'score', 'nearest'])
+  sort?: 'newest' | 'score' | 'nearest'
 
   @IsOptional()
   @Type(() => Number)
