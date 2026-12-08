@@ -128,7 +128,8 @@ export class LeadReplyService {
         : prisma.searchProfile.findFirst({ where: { userId: user.id, auto: true } }),
     ])
     // Shown above the reply, so a wrong business name or summary is caught before posting.
-    const replyingAs = owner?.brandName?.trim() || owner?.name?.trim() || null
+    // The same name the AI is given (brand name only): null means it writes as "we".
+    const replyingAs = owner?.brandName?.trim() || null
 
     if (lead.reply && !regenerate) {
       return { leadId: lead.id, reply: lead.reply, generatedAt: lead.replyGeneratedAt, cached: true, replyingAs }
