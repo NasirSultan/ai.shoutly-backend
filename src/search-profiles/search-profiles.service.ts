@@ -279,8 +279,11 @@ export class SearchProfilesService {
       if (!sameTopic) {
         // New keywords mean a different kind of buyer: open leads found for the
         // old keywords would show up as wrong leads. Leads the user replied to
-        // or dismissed stay (dismissed ones also keep the post from coming back).
-        const cleared = await prisma.finderLead.deleteMany({ where: { userId: user.id, status: 'NEW' } })
+        // or dismissed stay (dismissed ones also keep the post from coming back),
+        // and so do leads a hand-made search profile also found.
+        const cleared = await prisma.finderLead.deleteMany({
+          where: { userId: user.id, status: 'NEW', profiles: { every: { profileId: existing.id } } },
+        })
         if (cleared.count) this.logger.log(`Keywords changed for user ${user.id}: cleared ${cleared.count} open leads`)
       }
       return this.toAutoState(profile, missing, limits)
