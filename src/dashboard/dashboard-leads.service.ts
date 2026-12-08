@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { readDailySearch } from '../lead-finder/daily-search'
+import { DailySearchState, readDailySearch } from '../lead-finder/daily-search'
 import { hasLeadFinderAccess, LEAD_FINDER_UPGRADE_MESSAGE, LeadFinderUser } from '../lead-finder/lead-finder-access'
 
 const DAY_MS = 24 * 3600 * 1000
@@ -23,21 +23,20 @@ export function percent(part: number, whole: number): number | null {
   return whole > 0 ? Math.round((part / whole) * 100) : null
 }
 
-/** Button state for "Get leads". `searchesLeft` null = no limit (admin). */
-export function buildSearchState(
-  allowed: boolean,
-  profileId: string | null,
-  daily: { lastSearchedAt: string | null; searchesLeftToday: number | null },
-  now: Date,
-) {
+/**
+ * Button state for "Get leads". Leads update automatically at 9 AM / 9 PM IST;
+ * the button is only for the first search or when an automatic one failed.
+ * `searchesLeft` null = no limit (admin).
+ */
+export function buildSearchState(allowed: boolean, profileId: string | null, daily: DailySearchState) {
   const usedUp = daily.searchesLeftToday === 0
-  const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
   return {
     profileId,
     lastSearchedAt: daily.lastSearchedAt,
     searchesLeftToday: daily.searchesLeftToday,
     canSearch: allowed && !!profileId && !usedUp,
-    nextSearchAt: allowed && usedUp ? tomorrow.toISOString() : null,
+    // When new leads come in by themselves.
+    nextSearchAt: allowed ? daily.nextAutoSearchAt : null,
   }
 }
 
@@ -106,7 +105,7 @@ export class DashboardLeadsService {
         allowed,
         message: allowed ? null : LEAD_FINDER_UPGRADE_MESSAGE,
       },
-      search: buildSearchState(allowed, data.profileId, daily, now),
+      search: buildSearchState(allowed, data.profileId, daily),
       totals: {
         all: c.all,
         new: c.new,

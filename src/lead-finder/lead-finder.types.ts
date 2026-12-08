@@ -72,7 +72,7 @@ export const leadFinderConfig = () => ({
   /** A search answered from saved posts takes this long (random between the two), like a real one */
   cachedWaitMinSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MIN_SECONDS ?? 20),
   cachedWaitMaxSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MAX_SECONDS ?? 30),
-  /** Most new leads a user gets per UTC day, i.e. per search (admins: no limit) */
+  /** Most new leads a user gets per automatic run (9 AM / 9 PM IST), manual searches included (admins: no limit) */
   maxNewLeads: Number(process.env.LEAD_FINDER_MAX_NEW_LEADS ?? 10),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
