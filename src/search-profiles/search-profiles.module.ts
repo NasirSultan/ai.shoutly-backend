@@ -12,5 +12,7 @@ import { SearchProfilesService } from './search-profiles.service'
   imports: [AuthModule, RedisModule, AiUsageLogModule, ApifyModule],
   controllers: [SearchProfilesController],
   providers: [SearchProfilesService, RedditSource],
+  // Used by the automatic lead search to rebuild each user's profile first.
+  exports: [SearchProfilesService],
 })
 export class SearchProfilesModule {}

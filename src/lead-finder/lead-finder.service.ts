@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { readDailySearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
 import { LeadFetchQueue } from './lead-fetch.queue'
+import { currentRunStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
@@ -54,7 +55,7 @@ export class LeadFinderService {
       // The page may have been closed before the search was shown: save its leads now.
       if (settled) await this.attachSavedPools(user, profile)
       throw new HttpException(
-        "You've already searched for leads today. Your leads are saved below; the next search is available tomorrow.",
+        'Your leads update automatically at 9 AM and 9 PM (IST). New leads will appear here after the next update.',
         HttpStatus.TOO_MANY_REQUESTS,
       )
     }
@@ -161,7 +162,7 @@ export class LeadFinderService {
           state: 'completed' as const,
           result: job?.returnvalue ?? null,
           leadsAdded: added,
-          // Buyers found but held for a later day by the daily limit.
+          // Buyers found but held for a later run by the limit.
           leadsHeldBack: stats.heldBack,
           lastFetchedAt: pool.fetchedAt.toISOString(),
           // The search succeeded: today's search is now used.
@@ -337,7 +338,7 @@ export class LeadFinderService {
    * leads are never reset (status stays Replied/Dismissed), and cross-posts
    * collapse into one lead through the (userId, dedupeKey) unique key.
    */
-  /** `stats.heldBack`: buyers found but not added because today's limit was reached (they come in a later search). */
+  /** `stats.heldBack`: buyers found but not added because this run's limit was reached (they come in a later run). */
   private async attachPoolToUser(
     user: AuthUser,
     profile: SearchProfile,
@@ -346,15 +347,14 @@ export class LeadFinderService {
   ): Promise<number> {
     const userId = user.id
     const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
-    const today = new Date()
-    today.setUTCHours(0, 0, 0, 0)
-    // One search a day, so "new today" is "new in this search" (both platforms together).
-    // Possible spam doesn't use up the user's leads for the day.
-    const newToday = await prisma.finderLead.count({
-      where: { userId, createdAt: { gte: today }, rawPost: { spamReason: null } },
+    // Up to `maxNewLeads` per automatic run (9 AM / 9 PM IST), both platforms
+    // together. A manual search counts towards the run window it falls in.
+    // Possible spam doesn't use up the user's leads.
+    const newThisRun = await prisma.finderLead.count({
+      where: { userId, createdAt: { gte: currentRunStart() }, rawPost: { spamReason: null } },
     })
-    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the 10-a-day cap too.
-    const room = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : Math.max(maxNewLeads - newToday, 0)
+    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
+    const room = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : Math.max(maxNewLeads - newThisRun, 0)
     let added = await this.attachTeamPicks(userId, profile, room)
     const select = rankedPostSelect(queryKey)
     const exclusions = normalizeTerms(profile.exclusions)
@@ -520,11 +520,72 @@ export class LeadFinderService {
     return false
   }
 
-  /** Turns whatever is saved for the profile's searches into the user's leads. */
-  private async attachSavedPools(user: AuthUser, profile: SearchProfile) {
+  /**
+   * Scheduled search (9 AM / 9 PM IST): starts a fresh fetch for each of the
+   * profile's platforms, unless one ran in the last `skipIfFetchedWithinMinutes`
+   * (e.g. the user just searched). Returns the jobs to wait for. Doesn't use
+   * the user's one manual search a day.
+   */
+  async startScheduledFetch(profile: SearchProfile, skipIfFetchedWithinMinutes: number): Promise<string[]> {
+    const { freshMinutes } = leadFinderConfig()
+    const recentSince = new Date(Date.now() - skipIfFetchedWithinMinutes * 60_000)
+    const jobIds: string[] = []
     for (const platform of profile.platforms) {
-      await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, platform))
+      const queryKey = this.queryKeyFor(profile, platform)
+      const pool = await prisma.leadPool.findUnique({ where: { queryKey }, select: { fetchedAt: true } })
+      if (pool && pool.fetchedAt > recentSince) continue
+
+      const token = await this.limits.acquireFetchLock(queryKey, LOCK_TTL_SECONDS)
+      if (!token) {
+        // Already being fetched (another profile with the same search, or the user): wait on that job.
+        const running = await this.limits.getLockedJob(queryKey)
+        if (running) jobIds.push(running)
+        continue
+      }
+      const jobId = buildFetchJobId(queryKey, freshMinutes)
+      await this.limits.setLockedJob(queryKey, jobId, LOCK_TTL_SECONDS)
+      try {
+        await this.queue.add(
+          {
+            queryKey,
+            platform,
+            keywords: profile.keywords,
+            subreddits: platform === 'REDDIT' ? profile.subreddits : [],
+            topicKeywords: profile.topicKeywords,
+            ...this.localJobData(profile, platform),
+            lockToken: token,
+          },
+          jobId,
+        )
+      } catch (err) {
+        await this.limits.releaseFetchLock(queryKey, token)
+        throw err
+      }
+      jobIds.push(jobId)
     }
+    return jobIds
+  }
+
+  /** Where a fetch job is. A job no longer in the queue completed (completed jobs are removed after an hour, failed ones after a day). */
+  async fetchState(jobId: string): Promise<'running' | 'completed' | 'failed'> {
+    const job = await this.queue.getJob(jobId)
+    if (!job) return 'completed'
+    const state = await job.getState()
+    return state === 'completed' || state === 'failed' ? state : 'running'
+  }
+
+  /** After a scheduled search: adds the new buyers to the user's leads, within the daily limit. */
+  async attachScheduledResults(user: AuthUser, profile: SearchProfile): Promise<number> {
+    return this.attachSavedPools(user, profile)
+  }
+
+  /** Turns whatever is saved for the profile's searches into the user's leads. */
+  private async attachSavedPools(user: AuthUser, profile: SearchProfile): Promise<number> {
+    let added = 0
+    for (const platform of profile.platforms) {
+      added += await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, platform))
+    }
+    return added
   }
 
   private async getOwnedProfile(userId: string, profileId: string) {

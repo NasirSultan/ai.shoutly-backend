@@ -1,43 +1,81 @@
 import { RedisService } from '../common/redis/redis.service'
+import { nextRunAt } from './auto-search-schedule'
 
-// One successful "Get leads" per user per UTC day (admins: no limit), same
-// day boundary as Website Analysis. A failed search doesn't count, so the
-// user can try again until one succeeds. The leads themselves are saved in
-// Postgres, so the user can come back and view them any time.
+// Leads are found automatically at 9 AM and 9 PM IST (LeadFinderAutoSearchService).
+// "Get leads" is only for when that hasn't worked for the user:
+//  - their first search (nothing found for them yet), or
+//  - the last automatic search failed for them, or
+//  - an automatic search was missed (e.g. the server was down).
+// Admins can always search. A failed manual search doesn't count, so the user
+// can try again until one succeeds.
 
-/** When the user's last successful search finished. Kept with no expiry, for "Last searched". */
+/** When the user's last successful manual search finished. No expiry. */
 const lastSearchKey = (userId: string) => `lf:lastsearch:${userId}`
+/** The user's last automatic search: { at, ok }. No expiry. */
+const autoRunKey = (userId: string) => `lf:autorun:${userId}`
 
-const utcDay = (date: Date) => date.toISOString().slice(0, 10)
+/** Longer than the 12 hours between runs, plus room for a long run. */
+const MISSED_RUN_MS = 14 * 3_600_000
+
+export interface AutoRun {
+  at: string
+  ok: boolean
+}
 
 export interface DailySearchState {
+  /** Last time leads were searched for the user, manual or automatic */
   lastSearchedAt: string | null
-  /** null = no limit (admin) */
+  /** 1 = "Get leads" can be used now, 0 = leads update automatically, null = no limit (admin) */
   searchesLeftToday: number | null
+  /** Why "Get leads" is available: first search, or the automatic search failed or was missed */
+  searchReason: 'first' | 'auto-failed' | null
+  lastAutoSearchAt: string | null
+  nextAutoSearchAt: string
 }
 
 /**
- * Local testing only: LEAD_FINDER_UNLIMITED_SEARCHES=true lifts the one search
- * a day and the 10-new-leads-a-day cap for everyone on this server.
+ * Local testing only: LEAD_FINDER_UNLIMITED_SEARCHES=true lifts the search
+ * limit and the 10-new-leads-a-run cap for everyone on this server.
  * Never set it in production.
  */
 export const unlimitedSearches = () => process.env.LEAD_FINDER_UNLIMITED_SEARCHES === 'true'
 
-/** Fails open: if Redis is down the search is allowed rather than blocking everyone. */
-export async function readDailySearch(redis: RedisService, userId: string, isAdmin: boolean): Promise<DailySearchState> {
-  let lastSearchedAt: string | null = null
-  try {
-    const value = await redis.getClient().get(lastSearchKey(userId))
-    lastSearchedAt = value ? String(value) : null
-  } catch {
-    lastSearchedAt = null
-  }
-  if (isAdmin || unlimitedSearches()) return { lastSearchedAt, searchesLeftToday: null }
-  const usedToday = !!lastSearchedAt && utcDay(new Date(lastSearchedAt)) === utcDay(new Date())
-  return { lastSearchedAt, searchesLeftToday: usedToday ? 0 : 1 }
+const time = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0)
+
+/** Whether "Get leads" is available. Pure, for tests. */
+export function searchState(
+  lastManual: string | null,
+  auto: AutoRun | null,
+  isAdmin: boolean,
+  now = Date.now(),
+): DailySearchState {
+  const lastOk = Math.max(time(lastManual), auto?.ok ? time(auto.at) : 0)
+  const lastSearchedAt = lastOk ? new Date(lastOk).toISOString() : null
+  const base = { lastSearchedAt, lastAutoSearchAt: auto?.at ?? null, nextAutoSearchAt: nextRunAt(now).toISOString() }
+  if (isAdmin || unlimitedSearches()) return { ...base, searchesLeftToday: null, searchReason: null }
+  if (!lastOk) return { ...base, searchesLeftToday: 1, searchReason: 'first' }
+  const autoFailed = !!auto && !auto.ok && time(auto.at) > time(lastManual)
+  const missed = now - lastOk > MISSED_RUN_MS
+  if (autoFailed || missed) return { ...base, searchesLeftToday: 1, searchReason: 'auto-failed' }
+  return { ...base, searchesLeftToday: 0, searchReason: null }
 }
 
-/** Called only when a search succeeded. */
+/** Fails open: if Redis is down the search is allowed rather than blocking everyone. */
+export async function readDailySearch(redis: RedisService, userId: string, isAdmin: boolean): Promise<DailySearchState> {
+  let lastManual: string | null = null
+  let auto: AutoRun | null = null
+  try {
+    const client = redis.getClient()
+    const [manual, autoValue] = await Promise.all([client.get(lastSearchKey(userId)), client.get(autoRunKey(userId))])
+    lastManual = manual ? String(manual) : null
+    auto = autoValue ? (JSON.parse(String(autoValue)) as AutoRun) : null
+  } catch {
+    return { ...searchState(null, null, isAdmin), searchesLeftToday: isAdmin || unlimitedSearches() ? null : 1 }
+  }
+  return searchState(lastManual, auto, isAdmin)
+}
+
+/** Called only when a manual search succeeded. */
 export async function recordDailySearch(redis: RedisService, userId: string, at = new Date()): Promise<string> {
   const iso = at.toISOString()
   try {
@@ -46,6 +84,15 @@ export async function recordDailySearch(redis: RedisService, userId: string, at 
     // The limit fails open; the search itself already succeeded.
   }
   return iso
+}
+
+/** Called by the automatic search for each user it ran for. */
+export async function recordAutoRun(redis: RedisService, userId: string, ok: boolean, at = new Date()): Promise<void> {
+  try {
+    await redis.getClient().set(autoRunKey(userId), JSON.stringify({ at: at.toISOString(), ok } satisfies AutoRun))
+  } catch {
+    // Without the record the button may show; that is the safe side.
+  }
 }
 
 /**

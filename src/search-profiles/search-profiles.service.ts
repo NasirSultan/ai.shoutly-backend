@@ -125,7 +125,8 @@ interface SearchSuggestions {
 }
 
 /** GET /search-profiles/auto: the user's automatic profile, or what is missing to build it. */
-export interface AutoProfileState {
+/** Includes when "Get leads" is available and when leads update automatically (DailySearchState). */
+export interface AutoProfileState extends DailySearchState {
   /** true = there is a profile and "Get leads" can run */
   ready: boolean
   /** What the user still needs to set up */
@@ -135,12 +136,8 @@ export interface AutoProfileState {
   /** AI phrases a buyer would write, searched as well as the keywords */
   buyerPhrases: string[]
   profile: SearchProfile | null
-  /** Admins have no daily limit */
+  /** Admins have no search limit */
   isAdmin: boolean
-  /** When the last successful "Get leads" finished */
-  lastSearchedAt: string | null
-  /** One successful search a day; null = no limit (admin) */
-  searchesLeftToday: number | null
 }
 
 const deepseek = new OpenAI({

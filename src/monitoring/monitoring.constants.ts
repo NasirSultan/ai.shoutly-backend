@@ -8,6 +8,7 @@ export const CRON_HEARTBEATS = {
   sendDailyPostSummaries: { label: 'Daily post summary emails (every 10 minutes)', staleAfterMs: 35 * 60 * 1000 },
   cleanupOldBookings: { label: 'Demo booking cleanup (daily)', staleAfterMs: 26 * 60 * 60 * 1000 },
   purgeLeadFinderPosts: { label: 'Lead Finder old post cleanup (daily)', staleAfterMs: 26 * 60 * 60 * 1000 },
+  leadFinderAutoSearch: { label: 'Lead Finder automatic search (9 AM / 9 PM IST)', staleAfterMs: 14 * 60 * 60 * 1000 },
 } as const
 export type CronName = keyof typeof CRON_HEARTBEATS
 

@@ -65,6 +65,14 @@ export class LeadFinderLimitsService {
    * Global sliding-window cap on Apify runs per platform (one hour), plus a
    * daily usage row in Postgres for cost tracking.
    */
+  /** Apify calls still allowed this hour for the platform (shared by all users and the automatic search). */
+  async apifyCallsLeft(platform: LeadPlatform): Promise<number> {
+    const key = `lf:rl:apify:${platform}`
+    await this.client.sendCommand(['ZREMRANGEBYSCORE', key, '0', String(Date.now() - 3_600_000)])
+    const used = Number(await this.client.sendCommand(['ZCARD', key]))
+    return leadFinderConfig().apifyCallsPerHour - used
+  }
+
   async takeApifyCall(platform: LeadPlatform, endpoint: string): Promise<void> {
     const { apifyCallsPerHour } = leadFinderConfig()
     const key = `lf:rl:apify:${platform}`

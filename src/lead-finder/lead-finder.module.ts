@@ -3,12 +3,14 @@ import { AuthModule } from '../auth/auth.module'
 import { RedisModule } from '../common/redis/redis.module'
 import { AiUsageLogModule } from '../ai-usage/ai-usage-log.module'
 import { ApifyModule } from '../lib/apify/apify.module'
+import { SearchProfilesModule } from '../search-profiles/search-profiles.module'
 import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFetchQueue } from './lead-fetch.queue'
 import { LeadFetchWorker } from './lead-fetch.worker'
 import { LeadFinderController } from './lead-finder.controller'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderRetentionService } from './lead-finder-retention.service'
+import { LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
 import { LeadFinderService } from './lead-finder.service'
 import { LeadReplyService } from './lead-reply.service'
 import { FacebookSource } from './sources/facebook.source'
@@ -17,7 +19,7 @@ import { RedditSource } from './sources/reddit.source'
 // Lead Finder: public Reddit/Facebook posts from people looking to hire.
 // The fetch worker runs inside the API process, like the post publishing worker.
 @Module({
-  imports: [AuthModule, RedisModule, AiUsageLogModule, ApifyModule],
+  imports: [AuthModule, RedisModule, AiUsageLogModule, ApifyModule, SearchProfilesModule],
   controllers: [LeadFinderController],
   providers: [
     LeadFinderService,
@@ -27,6 +29,7 @@ import { RedditSource } from './sources/reddit.source'
     LeadClassifierService,
     LeadReplyService,
     LeadFinderRetentionService,
+    LeadFinderAutoSearchService,
     RedditSource,
     FacebookSource,
   ],

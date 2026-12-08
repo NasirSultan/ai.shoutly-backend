@@ -61,7 +61,7 @@ describe('search answered from saved posts', () => {
     const { service } = setup()
     await service.requestLeads(user, 'p1')
     jest.setSystemTime(start + 60_000)
-    await expect(service.requestLeads(user, 'p1')).rejects.toThrow('already searched')
+    await expect(service.requestLeads(user, 'p1')).rejects.toThrow('update automatically')
     expect(service.attachPoolToUser).toHaveBeenCalledTimes(2)
   })
 

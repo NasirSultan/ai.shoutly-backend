@@ -15,17 +15,16 @@ describe('dashboard leads', () => {
     expect(percent(-3, 6)).toBe(-50)
   })
 
-  it('locks search when used up, on a free plan, or without a profile', () => {
-    const left = { lastSearchedAt: null, searchesLeftToday: 1 }
-    const used = { lastSearchedAt: now.toISOString(), searchesLeftToday: 0 }
-    const admin = { lastSearchedAt: now.toISOString(), searchesLeftToday: null }
-    expect(buildSearchState(true, 'p', left, now)).toMatchObject({ canSearch: true, nextSearchAt: null })
-    expect(buildSearchState(true, 'p', used, now)).toMatchObject({
-      canSearch: false,
-      nextSearchAt: '2026-12-05T00:00:00.000Z',
-    })
-    expect(buildSearchState(false, 'p', left, now).canSearch).toBe(false)
-    expect(buildSearchState(true, null, left, now).canSearch).toBe(false)
-    expect(buildSearchState(true, 'p', admin, now)).toMatchObject({ canSearch: true, nextSearchAt: null })
+  it('locks search when leads update automatically, on a free plan, or without a profile', () => {
+    const next = '2026-12-04T15:30:00.000Z'
+    const base = { lastAutoSearchAt: null, nextAutoSearchAt: next, searchReason: null }
+    const first = { ...base, lastSearchedAt: null, searchesLeftToday: 1, searchReason: 'first' as const }
+    const auto = { ...base, lastSearchedAt: now.toISOString(), searchesLeftToday: 0 }
+    const admin = { ...base, lastSearchedAt: now.toISOString(), searchesLeftToday: null }
+    expect(buildSearchState(true, 'p', first)).toMatchObject({ canSearch: true, nextSearchAt: next })
+    expect(buildSearchState(true, 'p', auto)).toMatchObject({ canSearch: false, nextSearchAt: next })
+    expect(buildSearchState(false, 'p', first)).toMatchObject({ canSearch: false, nextSearchAt: null })
+    expect(buildSearchState(true, null, first).canSearch).toBe(false)
+    expect(buildSearchState(true, 'p', admin).canSearch).toBe(true)
   })
 })
