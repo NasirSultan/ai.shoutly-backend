@@ -3,9 +3,13 @@ jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string)
 const access = jest.fn()
 jest.mock('./lead-finder-access', () => ({ hasLeadFinderAccess: (u: any) => access(u) }))
 const recorded: Record<string, boolean> = {}
-jest.mock('./daily-search', () => ({ recordAutoRun: async (_r: any, userId: string, ok: boolean) => { recorded[userId] = ok } }))
+const times: Record<string, any> = {}
+jest.mock('./daily-search', () => ({
+  recordAutoRun: async (_r: any, userId: string, ok: boolean) => { recorded[userId] = ok },
+  readSearchTimes: async (_r: any, userId: string) => times[userId] ?? { auto: null, lastManual: null },
+}))
 
-import { CronTime } from 'cron'
+import { CronJob } from 'cron'
 import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE, LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
 
 const profile = (id: string, userId: string) => ({ id, userId, platforms: ['REDDIT'], keywords: ['seo'] })
@@ -21,6 +25,7 @@ describe('automatic lead search', () => {
     jest.clearAllMocks()
     jest.useFakeTimers()
     for (const k of Object.keys(recorded)) delete recorded[k]
+    for (const k of Object.keys(times)) delete times[k]
     delete process.env.LEAD_FINDER_AUTO_SEARCH
     leadFinder = {
       startScheduledFetch: jest.fn(async (p: any) => [`job-${p.id}`]),
@@ -85,6 +90,49 @@ describe('automatic lead search', () => {
     expect(leadFinder.startScheduledFetch).not.toHaveBeenCalled()
   })
 
+  it('skips users already searched in this run window', async () => {
+    times.u1 = { auto: { at: new Date().toISOString(), ok: true }, lastManual: null }
+    const result = await run()
+    expect(result?.users).toBe(1)
+    expect(recorded).toEqual({ u2: true })
+  })
+
+  it('catches up a missed run once, and not when it already finished', async () => {
+    const store = new Map<string, string>()
+    redis.getClient = () => ({
+      sendCommand: jest.fn(async ([cmd, key]: string[]) => {
+        if (cmd === 'GET') return store.get(key) ?? null
+        if (cmd === 'SET') return store.has(key) ? null : (store.set(key, '1'), 'OK')
+        return 1
+      }),
+    })
+    jest.setSystemTime(new Date('2026-12-10T16:00:00Z')) // 30 min after the 9 PM IST run
+    const first = service.catchUp()
+    await jest.runAllTimersAsync()
+    await first
+    expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+    expect(store.has('lf:autosearch:done:2026-12-10T15:30:00.000Z')).toBe(true)
+    await service.catchUp()
+    expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('leaves the first minutes to the scheduled run', async () => {
+    jest.setSystemTime(new Date('2026-12-10T15:33:00Z'))
+    await service.catchUp()
+    expect(db.user.findMany).not.toHaveBeenCalled()
+  })
+
+  it('searches on page open only when this window missed the user', async () => {
+    jest.setSystemTime(new Date('2026-12-10T16:00:00Z'))
+    times.u1 = { auto: { at: '2026-12-10T03:31:00Z', ok: true }, lastManual: null }
+    times.u2 = { auto: { at: '2026-12-10T15:31:00Z', ok: true }, lastManual: null }
+    expect(await service.ensureCurrentRun({ id: 'u1' })).toBe(true)
+    expect(await service.ensureCurrentRun({ id: 'u2' })).toBe(false) // already searched
+    expect(await service.ensureCurrentRun({ id: 'u9' })).toBe(false) // never searched: first search is a click
+    await jest.runAllTimersAsync()
+    expect(recorded).toEqual({ u1: true })
+  })
+
   it('can be turned off', async () => {
     process.env.LEAD_FINDER_AUTO_SEARCH = 'false'
     await service.scheduledRun()
@@ -92,10 +140,10 @@ describe('automatic lead search', () => {
   })
 
   it('is scheduled at 9 AM and 9 PM India time', () => {
-    const time = new CronTime(AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE)
-    const first = time.getNextDateFrom(new Date('2026-12-08T00:00:00Z'))
-    const second = time.getNextDateFrom(first.toJSDate())
-    expect(first.toUTC().toISO()).toBe('2026-12-08T03:30:00.000Z')
-    expect(second.toUTC().toISO()).toBe('2026-12-08T15:30:00.000Z')
+    // The same CronJob @nestjs/schedule creates (CronTime alone ignores the
+    // time zone and follows the machine's own).
+    jest.setSystemTime(new Date('2026-12-08T00:00:00Z'))
+    const job = CronJob.from({ cronTime: AUTO_SEARCH_CRON, timeZone: AUTO_SEARCH_TIMEZONE, onTick: () => {}, start: false })
+    expect(job.nextDates(2).map((d) => d.toUTC().toISO())).toEqual(['2026-12-08T03:30:00.000Z', '2026-12-08T15:30:00.000Z'])
   })
 })

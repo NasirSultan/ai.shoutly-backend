@@ -6,6 +6,7 @@ import { ListLeadsDto } from './dto/list-leads.dto'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 import { GenerateReplyDto } from './dto/generate-reply.dto'
 import { LeadReplyService } from './lead-reply.service'
+import { LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
 
 @Controller('lead-finder')
 @UseGuards(AuthGuard)
@@ -13,6 +14,7 @@ export class LeadFinderController {
   constructor(
     private readonly leadFinderService: LeadFinderService,
     private readonly leadReplyService: LeadReplyService,
+    private readonly autoSearch: LeadFinderAutoSearchService,
   ) {}
 
   // "Get leads" for one search profile. Cache hit: ready now. Miss: returns job ids to poll.
@@ -26,9 +28,15 @@ export class LeadFinderController {
     return this.leadFinderService.getFetchStatus(req.user, jobId, profileId)
   }
 
+  // Opening the leads also starts this 9 AM / 9 PM search for the user if it
+  // hasn't reached them yet (autoSearchStarted: true; leads arrive in a minute or two).
   @Get('leads')
-  list(@Req() req, @Query(new ValidationPipe({ whitelist: true, transform: true })) query: ListLeadsDto) {
-    return this.leadFinderService.listLeads(req.user, query)
+  async list(@Req() req, @Query(new ValidationPipe({ whitelist: true, transform: true })) query: ListLeadsDto) {
+    const [leads, autoSearchStarted] = await Promise.all([
+      this.leadFinderService.listLeads(req.user, query),
+      this.autoSearch.ensureCurrentRun(req.user).catch(() => false),
+    ])
+    return { ...leads, autoSearchStarted }
   }
 
   @Patch('leads/:id')

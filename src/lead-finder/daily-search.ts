@@ -86,6 +86,20 @@ export async function recordDailySearch(redis: RedisService, userId: string, at 
   return iso
 }
 
+/** The user's last automatic search and last manual one. null = none, or Redis is down. */
+export async function readSearchTimes(
+  redis: RedisService,
+  userId: string,
+): Promise<{ auto: AutoRun | null; lastManual: string | null } | null> {
+  try {
+    const client = redis.getClient()
+    const [manual, autoValue] = await Promise.all([client.get(lastSearchKey(userId)), client.get(autoRunKey(userId))])
+    return { lastManual: manual ? String(manual) : null, auto: autoValue ? (JSON.parse(String(autoValue)) as AutoRun) : null }
+  } catch {
+    return null
+  }
+}
+
 /** Called by the automatic search for each user it ran for. */
 export async function recordAutoRun(redis: RedisService, userId: string, ok: boolean, at = new Date()): Promise<void> {
   try {

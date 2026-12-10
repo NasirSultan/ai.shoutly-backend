@@ -1,12 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common'
-import { Cron } from '@nestjs/schedule'
+import { Cron, CronExpression } from '@nestjs/schedule'
 import { LeadPlatform, Plan, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { MonitoringService } from '../monitoring/monitoring.service'
 import { SearchProfilesService } from '../search-profiles/search-profiles.service'
-import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE } from './auto-search-schedule'
-import { recordAutoRun } from './daily-search'
+import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE, currentRunStart } from './auto-search-schedule'
+import { readSearchTimes, recordAutoRun } from './daily-search'
 import { LeadFinderUser, hasLeadFinderAccess } from './lead-finder-access'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderService } from './lead-finder.service'
@@ -25,8 +25,14 @@ const MAX_BUDGET_WAIT_MS = 65 * 60_000
 const POLL_MS = 20_000
 // A run stops starting new users after this, well before the next run.
 const MAX_RUN_MS = 11 * 3_600_000
-// Only one server runs each scheduled search.
-const RUN_LOCK_SECONDS = 11 * 3_600
+// Only one server runs each scheduled search. Renewed before each user, so a
+// run that died with its server frees the lock and the catch-up finishes it.
+const RUN_LOCK_SECONDS = 2 * 3_600
+// The catch-up leaves the first minutes of a run to the 9 AM / 9 PM cron itself.
+const CATCH_UP_AFTER_MS = 10 * 60_000
+// How long a finished run is remembered (longer than the 12 hours between runs).
+const DONE_SECONDS = 13 * 3_600
+const time = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0)
 // Same plans as lead-finder-access.ts; hasLeadFinderAccess makes the final check.
 const PAID_PLANS: Plan[] = [Plan.BUSINESS, Plan.AUTOPILOT, Plan.GROWTH]
 
@@ -69,8 +75,45 @@ export class LeadFinderAutoSearchService {
     await this.run()
   }
 
+  /**
+   * A 9 AM / 9 PM run can be missed (server restarting or busy at that
+   * minute). Every 10 minutes: if this slot's run hasn't finished, run it now.
+   * Users already searched in this slot are skipped.
+   */
+  @Cron(CronExpression.EVERY_10_MINUTES, { name: 'leadFinderAutoSearchCatchUp' })
+  async catchUp() {
+    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false' || this.running) return
+    const slot = currentRunStart()
+    const age = Date.now() - slot.getTime()
+    if (age < CATCH_UP_AFTER_MS || age > MAX_RUN_MS) return
+    if (await this.slotDone(slot)) return
+    this.logger.warn(`Automatic lead search for ${slot.toISOString()} was missed or stopped, catching up`)
+    await this.run()
+  }
+
+  /**
+   * Called when the user opens Lead Finder: if this slot's search hasn't
+   * reached them yet, searches for them now, in the background. Only for users
+   * who have searched before (the first search stays a "Get leads" click).
+   * Returns true when a search was started.
+   */
+  async ensureCurrentRun(user: LeadFinderUser): Promise<boolean> {
+    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false') return false
+    const slot = currentRunStart()
+    const times = await readSearchTimes(this.redis, user.id)
+    if (!times?.auto && !times?.lastManual) return false
+    if (Math.max(time(times.auto?.at), time(times.lastManual)) >= slot.getTime()) return false
+    if (!(await hasLeadFinderAccess(user))) return false
+    if (!(await this.takeUserLock(user.id, slot))) return false
+    void this.searchForUser(user, slot, true).catch((err) =>
+      this.logger.error(`Search on open failed for user ${user.id}: ${(err as Error).message}`),
+    )
+    return true
+  }
+
   async run(): Promise<AutoRunSummary | null> {
-    if (this.running || !(await this.takeRunLock())) {
+    const slot = currentRunStart()
+    if (this.running || !(await this.takeRunLock(slot))) {
       this.logger.warn('Automatic lead search already running, skipped')
       return null
     }
@@ -83,7 +126,8 @@ export class LeadFinderAutoSearchService {
       const lane = async () => {
         while (next < users.length && Date.now() - startedAt < MAX_RUN_MS) {
           const user = users[next++]
-          const result = await this.searchForUser(user)
+          await this.renewRunLock(slot)
+          const result = await this.searchForUser(user, slot)
           if (!result) continue
           summary.users++
           summary.leadsAdded += result.added
@@ -92,6 +136,7 @@ export class LeadFinderAutoSearchService {
       }
       await Promise.all(Array.from({ length: LANES }, lane))
       if (next < users.length) this.logger.warn(`Automatic lead search: ran out of time, ${users.length - next} users not searched`)
+      else await this.markSlotDone(slot)
 
       const minutes = Math.round((Date.now() - startedAt) / 60_000)
       this.logger.log(
@@ -121,8 +166,17 @@ export class LeadFinderAutoSearchService {
     return users
   }
 
-  /** null = nothing to search (no Website Analysis keywords yet). */
-  private async searchForUser(user: LeadFinderUser): Promise<{ ok: boolean; added: number } | null> {
+  /** null = nothing to search (no Website Analysis keywords yet), or already searched in this slot. */
+  private async searchForUser(
+    user: LeadFinderUser,
+    slot: Date,
+    locked = false,
+  ): Promise<{ ok: boolean; added: number } | null> {
+    if (!locked) {
+      const times = await readSearchTimes(this.redis, user.id)
+      if (time(times?.auto?.at) >= slot.getTime()) return null
+      if (!(await this.takeUserLock(user.id, slot))) return null
+    }
     try {
       // Picks up keyword and location changes, and creates the profile for a new user.
       await this.profiles.syncAutoProfile(user)
@@ -189,12 +243,38 @@ export class LeadFinderAutoSearchService {
   }
 
   /** Fails open: if Redis is down this server runs the search anyway. */
-  private async takeRunLock(): Promise<boolean> {
+  private async takeRunLock(slot: Date): Promise<boolean> {
+    return this.setOnce(`lf:autosearch:${slot.toISOString()}`, RUN_LOCK_SECONDS)
+  }
+
+  private async renewRunLock(slot: Date) {
     try {
-      const slot = new Date().toISOString().slice(0, 13)
-      const ok = await this.redis
-        .getClient()
-        .sendCommand(['SET', `lf:autosearch:${slot}`, '1', 'NX', 'EX', String(RUN_LOCK_SECONDS)])
+      await this.redis.getClient().sendCommand(['EXPIRE', `lf:autosearch:${slot.toISOString()}`, String(RUN_LOCK_SECONDS)])
+    } catch {
+      // Fails open, like the lock itself.
+    }
+  }
+
+  /** One search per user per slot, whether started by the run or by opening the page. */
+  private async takeUserLock(userId: string, slot: Date): Promise<boolean> {
+    return this.setOnce(`lf:autosearch:user:${userId}:${slot.toISOString()}`, RUN_LOCK_SECONDS)
+  }
+
+  private async markSlotDone(slot: Date) {
+    await this.setOnce(`lf:autosearch:done:${slot.toISOString()}`, DONE_SECONDS)
+  }
+
+  private async slotDone(slot: Date): Promise<boolean> {
+    try {
+      return !!(await this.redis.getClient().sendCommand(['GET', `lf:autosearch:done:${slot.toISOString()}`]))
+    } catch {
+      return true // Redis down: don't start extra runs
+    }
+  }
+
+  private async setOnce(key: string, seconds: number): Promise<boolean> {
+    try {
+      const ok = await this.redis.getClient().sendCommand(['SET', key, '1', 'NX', 'EX', String(seconds)])
       return String(ok) === 'OK'
     } catch {
       return true
