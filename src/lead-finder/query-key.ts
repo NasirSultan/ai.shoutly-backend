@@ -1,6 +1,7 @@
 import { createHash } from 'crypto'
 import { LeadPlatform } from '@prisma/client'
 import { stripContacts } from './spam'
+import { currentRunStart } from './auto-search-schedule'
 
 /** Lowercase, trim, collapse spaces, drop a leading r/, de-duplicate and sort. */
 export function normalizeTerms(terms: string[] | undefined | null): string[] {
@@ -37,6 +38,27 @@ export function buildQueryKey(
   if (localTerms.length) scope.local = localTerms
   const hash = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0, 32)
   return `${platform.toLowerCase()}_${hash}`
+}
+
+const TWELVE_HOURS_MS = 12 * 3_600_000
+
+/**
+ * The phrases Facebook searches now. Facebook costs one Apify run per phrase,
+ * so each run searches `perRun` of them and the next run (9 AM / 9 PM IST)
+ * the next ones, so every phrase is searched each day or two. Stays the same
+ * within a run window, so the cache key does too.
+ */
+export function facebookSearchTerms(
+  profile: { facebookPhrases?: string[] | null; keywords: string[] },
+  perRun: number,
+  now = Date.now(),
+): string[] {
+  const phrases = profile.facebookPhrases?.length ? profile.facebookPhrases : profile.keywords
+  if (perRun <= 0 || phrases.length <= perRun) return phrases
+  const groups = Math.ceil(phrases.length / perRun)
+  // Counts run windows (9 AM / 9 PM IST): the n-th window searches group n.
+  const turn = Math.floor(currentRunStart(now).getTime() / TWELVE_HOURS_MS) % groups
+  return phrases.slice(turn * perRun, turn * perRun + perRun)
 }
 
 /** Deterministic job id: one fetch per query per freshness window. */

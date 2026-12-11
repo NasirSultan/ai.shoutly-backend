@@ -84,9 +84,11 @@ export const leadFinderConfig = () => ({
   /** Posts from the extra local-subreddit run (location-aware search) */
   redditLocalLimit: Number(process.env.LEAD_FINDER_REDDIT_LOCAL_LIMIT ?? 50),
   facebookLimit: Number(process.env.LEAD_FINDER_FACEBOOK_LIMIT ?? 10),
-  facebookQueries: Number(process.env.LEAD_FINDER_FACEBOOK_QUERIES ?? 2),
+  /** Facebook phrases per search; the rest are searched in the next runs (rotation). Fixed in code, not set by env. */
+  facebookQueries: 4,
   userFetchesPerMin: Number(process.env.LEAD_FINDER_USER_FETCHES_PER_MIN ?? 4),
-  apifyCallsPerHour: Number(process.env.LEAD_FINDER_APIFY_CALLS_PER_HOUR ?? 30),
+  /** Most Apify runs per platform per hour (safety limit against high bills). Fixed in code, not set by env. */
+  apifyCallsPerHour: 100,
   /** AI replies one user may ask for per minute (each one is an AI call) */
   repliesPerMin: Number(process.env.LEAD_FINDER_REPLIES_PER_MIN ?? 6),
   /** Leads whose post is older than this are marked stale in the UI */
