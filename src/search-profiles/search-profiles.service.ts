@@ -461,8 +461,8 @@ List subreddits from most active to least, and only ones whose main purpose is t
 
   /** AI buyer phrases, subreddits and exclusions, cached until the inputs change. */
   private async cachedSuggestions(userId: string, summary: string | null, keywords: string[]) {
-    // v2: replies now also carry one Facebook phrase per keyword.
-    const cacheKey = `lead-finder:suggestions:v2:${userId}:${createHash('sha1')
+    // v3: Facebook phrases in buyers' own words ("can anyone recommend", "i need").
+    const cacheKey = `lead-finder:suggestions:v3:${userId}:${createHash('sha1')
       .update(JSON.stringify([summary, keywords]))
       .digest('hex')}`
     const cached = await this.readCache(cacheKey)
@@ -569,10 +569,11 @@ Return ONLY a JSON object:
   "name": "short profile name, e.g. \\"Web development leads\\"",
   "keywords": ["4-6 short search phrases a BUYER would write, e.g. \\"hiring web developer\\", \\"need a website built\\", \\"looking for seo agency\\""],
   "subreddits": ["4-6 real, active subreddit names (no r/ prefix) where people post requests to hire this kind of work, e.g. forhire, smallbusiness"],
-  "facebookPhrases": ["exactly one phrase per service keyword, in the same order: how someone who wants to BUY or HIRE that service would ask for it in a post, 2-5 words, e.g. \"web developer\" -> \"need a web developer\", \"pmp exam preparation\" -> \"looking for pmp course\", \"pos system\" -> \"recommend pos system\""],
+  "facebookPhrases": {${serviceKeywords.map((k, i) => `${JSON.stringify(k)}: "${i % 2 ? 'i need ...' : 'can anyone recommend ...'}"`).join(', ')}},
   "exclusions": ["3-6 specific phrases that only appear in posts to skip (people selling their own services or looking for a job), e.g. \\"[for hire]\\", \\"looking for work\\", \\"open to work\\". Never common single words like \\"free\\" or \\"cheap\\", which also appear in real buyers' posts"]
 }
-Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds posts containing every word, so long sentences find nothing. Never include the business's own name.`
+Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds posts containing every word, so long sentences find nothing. Never include the business's own name.
+facebookPhrases: keep every key exactly as given and complete its phrase, keeping the given first words. Each is what a BUYER of that exact keyword types in a Facebook post, in words sellers don't use in their ads: name the person or thing in everyday words, 4-8 words in total (e.g. "can anyone recommend a web designer", "can anyone recommend a pmp course", "i need someone to run my facebook ads", "i need help with seo for my website"). Never use "services", "agency", "looking for" or "hiring" in them.`
 
     let raw: string
     try {
@@ -581,7 +582,7 @@ Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds pos
         messages: [{ role: 'user', content: prompt }],
         response_format: { type: 'json_object' },
         temperature: 0,
-        max_tokens: 600,
+        max_tokens: 900,
       })
       this.aiUsageLogService.logText({
         userId: null,
@@ -611,7 +612,7 @@ Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds pos
       suggestedName: typeof data?.name === 'string' && data.name.trim() ? data.name.trim().slice(0, 80) : 'My leads',
       // If the AI gave nothing usable, fall back to the user's own keywords.
       keywords: keywords.length ? keywords : serviceKeywords.slice(0, 6),
-      facebookPhrases: buyerPhrasesFor(serviceKeywords, Array.isArray(data?.facebookPhrases) ? data.facebookPhrases : []),
+      facebookPhrases: buyerPhrasesFor(serviceKeywords, serviceKeywords.map((k) => data?.facebookPhrases?.[k])),
       subreddits: normalizeTerms(Array.isArray(data?.subreddits) ? data.subreddits.map(String) : [])
         .filter((s) => SUBREDDIT_NAME.test(s))
         .slice(0, 6),
@@ -641,12 +642,19 @@ Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds pos
 
 /**
  * One Facebook phrase per keyword, same order. A missing or unusable AI phrase
- * falls back to "need <keyword>", so every keyword is still searched as a buyer.
+ * falls back to "can anyone recommend <keyword>" (or the keyword itself when it
+ * already reads like a request), so every keyword is still searched as a buyer.
+ * On Facebook, "need <service>" mostly finds sellers' ads.
  */
 export function buyerPhrasesFor(keywords: string[], aiPhrases: unknown[] = []): string[] {
   return keywords.map((keyword, i) => {
     const phrase = typeof aiPhrases[i] === 'string' ? String(aiPhrases[i]).trim().toLowerCase().replace(/\s+/g, ' ') : ''
     const words = phrase.split(' ').length
-    return phrase && phrase.length <= 60 && words >= 2 && words <= 6 ? phrase : `need ${keyword.toLowerCase()}`
+    return phrase && phrase.length <= 60 && words >= 2 && words <= 8 ? phrase : fallbackPhrase(keyword)
   })
+}
+
+function fallbackPhrase(keyword: string): string {
+  const text = keyword.trim().toLowerCase()
+  return /^(looking for|need|i need|hire|hiring|build|recommend|want)\b/.test(text) ? text : `can anyone recommend ${text}`
 }
