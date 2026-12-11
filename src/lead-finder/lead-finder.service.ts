@@ -8,7 +8,7 @@ import { currentRunStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
-import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, facebookSearchTerms, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
 import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
 import { copyCounts } from './spam-groups'
@@ -84,7 +84,7 @@ export class LeadFinderService {
             {
               queryKey,
               platform,
-              keywords: profile.keywords,
+              keywords: this.searchTermsFor(profile, platform),
               subreddits: platform === 'REDDIT' ? profile.subreddits : [],
               topicKeywords: profile.topicKeywords,
               ...this.localJobData(profile, platform),
@@ -549,7 +549,7 @@ export class LeadFinderService {
           {
             queryKey,
             platform,
-            keywords: profile.keywords,
+            keywords: this.searchTermsFor(profile, platform),
             subreddits: platform === 'REDDIT' ? profile.subreddits : [],
             topicKeywords: profile.topicKeywords,
             ...this.localJobData(profile, platform),
@@ -597,11 +597,16 @@ export class LeadFinderService {
   private queryKeyFor(profile: SearchProfile, platform: LeadPlatform) {
     return buildQueryKey(
       platform,
-      profile.keywords,
+      this.searchTermsFor(profile, platform),
       profile.subreddits,
       profile.topicKeywords,
       localSearchPlan(profile),
     )
+  }
+
+  /** Reddit searches every phrase in one run; Facebook a few per run, in turns. */
+  private searchTermsFor(profile: SearchProfile, platform: LeadPlatform): string[] {
+    return platform === 'FACEBOOK' ? facebookSearchTerms(profile, leadFinderConfig().facebookQueries) : profile.keywords
   }
 
   /** The location-aware part of a fetch job, only for the platform it applies to. */
