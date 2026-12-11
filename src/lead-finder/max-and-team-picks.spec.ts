@@ -8,9 +8,9 @@ jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string)
 
 import { LeadFinderService, matchesTopic } from './lead-finder.service'
 
-const profile: any = { id: 'p1', keywords: ['pmp exam prep'], topicKeywords: ['pmp exam prep'], exclusions: [] }
+const profile: any = { id: 'p1', platforms: ['REDDIT'], subreddits: [], keywords: ['pmp exam prep'], topicKeywords: ['pmp exam prep'], exclusions: [] }
 const post = (n: number, relevance: number) => ({
-  id: `r${n}`, dedupeKey: `k${n}`, intentScore: 60, title: null, body: 'x', poolLinks: [{ relevance }],
+  id: `r${n}`, dedupeKey: `k${n}`, platform: 'REDDIT', author: `a${n}`, authorUrl: null, intentScore: 60, title: null, body: 'x', poolLinks: [{ relevance }],
 })
 
 describe('lead limit and team picks', () => {
@@ -19,14 +19,16 @@ describe('lead limit and team picks', () => {
   let spamPosts: ReturnType<typeof post>[]
   const isSpamQuery = (args: any) => args?.where?.spamReason?.not === null
   const service: any = new LeadFinderService({} as any, {} as any, {} as any)
-  const attach = (role?: string) => service.attachPoolToUser({ id: 'u1', role }, profile, 'q')
+  const attach = (role?: string) => service.attachPools({ id: 'u1', role }, profile, ['REDDIT'])
 
   beforeEach(() => {
     // A local .env may lift the daily cap for manual testing; these tests check the cap.
     delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES
     leads = []
     db.finderLead.count.mockImplementation(async () => leads.length)
-    db.finderLead.findMany.mockImplementation(async () => leads.map((k) => ({ dedupeKey: k, id: k })))
+    db.finderLead.findMany.mockImplementation(async () => 
+      leads.map((k) => ({ dedupeKey: k, id: k, rawPost: { platform: 'REDDIT', author: `a${k.slice(1)}`, authorUrl: null } })),
+    )
     db.finderLead.createMany.mockImplementation(async ({ data }: any) => {
       const fresh = data.filter((d: any) => !leads.includes(d.dedupeKey))
       leads.push(...fresh.map((d: any) => d.dedupeKey))
@@ -66,7 +68,7 @@ describe('lead limit and team picks', () => {
   it('strict profiles take only direct requests and no weaker top-up', async () => {
     db.socialRawPost.findMany.mockClear()
     db.socialRawPost.findMany.mockResolvedValue([])
-    await service.attachPoolToUser({ id: 'u1' }, { ...profile, strict: true }, 'q')
+    await service.attachPools({ id: 'u1' }, { ...profile, strict: true }, ['REDDIT'])
     // The lead query and the possible-spam query, no weaker top-up
     expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(2)
     expect(db.socialRawPost.findMany.mock.calls[0][0].where).toMatchObject({ directRequest: true, spamReason: null })
@@ -79,8 +81,8 @@ describe('lead limit and team picks', () => {
     expect(await attach()).toBe(10)
     expect(leads.filter((k) => Number(k.slice(1)) >= 200)).toHaveLength(5)
     // The daily count ignores possible spam.
-    const newToday = db.finderLead.count.mock.calls.find((c: any) => c[0]?.where?.createdAt)
-    expect(newToday[0].where.rawPost).toEqual({ spamReason: null })
+    const newToday = db.finderLead.findMany.mock.calls.flatMap((c: any) => c[0]?.where?.AND ?? []).find((w: any) => w.createdAt)
+    expect(newToday.rawPost).toEqual({ spamReason: null })
   })
 
   it('never makes normal leads from possible spam', async () => {
@@ -88,6 +90,25 @@ describe('lead limit and team picks', () => {
     const leadQueries = db.socialRawPost.findMany.mock.calls.filter((c: any) => !isSpamQuery(c[0]))
     expect(leadQueries.length).toBeGreaterThan(0)
     leadQueries.forEach((c: any) => expect(c[0].where.spamReason).toBeNull())
+  })
+
+  it('never takes advice posts, in the main search or the top-up', async () => {
+    db.socialRawPost.findMany.mockClear()
+    db.socialRawPost.findMany.mockResolvedValue([])
+    await attach()
+    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(3)
+    db.socialRawPost.findMany.mock.calls.forEach((c: any) => expect(c[0].where.directRequest).toBe(true))
+  })
+
+  it('adds one lead per person, now and in a later search', async () => {
+    const same = [post(1, 70), post(2, 95), post(3, 80)].map((p) => ({ ...p, author: 'Sam', authorUrl: null }))
+    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? [] : same))
+    db.finderLead.findMany.mockImplementation(async () =>
+      leads.map((k) => ({ dedupeKey: k, id: k, rawPost: { platform: 'REDDIT', author: 'Sam', authorUrl: null } })),
+    )
+    expect(await attach()).toBe(1)
+    expect(leads).toEqual(['k2'])
+    expect(await attach()).toBe(0)
   })
 
   it('matches whole words only', () => {

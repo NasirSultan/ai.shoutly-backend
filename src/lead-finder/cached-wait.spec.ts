@@ -21,7 +21,7 @@ function setup() {
   const limits: any = { takeUserFetch: jest.fn(), acquireFetchLock: jest.fn().mockResolvedValue('t'), setLockedJob: jest.fn() }
   const service: any = new LeadFinderService(queue, limits, redis)
   service.getOwnedProfile = async () => profile
-  service.attachPoolToUser = jest.fn().mockResolvedValue(3)
+  service.attachPools = jest.fn().mockResolvedValue(3)
   return { service, queue, store }
 }
 
@@ -46,7 +46,7 @@ describe('search answered from saved posts', () => {
     const readyAt = cachedReadyAt(res.platforms[0].jobId)!
     expect(readyAt - start).toBeGreaterThanOrEqual(20_000)
     expect(readyAt - start).toBeLessThanOrEqual(30_000)
-    expect(service.attachPoolToUser).not.toHaveBeenCalled()
+    expect(service.attachPools).not.toHaveBeenCalled()
     expect((await service.getFetchStatus(user, res.platforms[0].jobId, 'p1')).state).toBe('running')
     expect(store.has('lf:lastsearch:u1')).toBe(false)
 
@@ -62,7 +62,7 @@ describe('search answered from saved posts', () => {
     await service.requestLeads(user, 'p1')
     jest.setSystemTime(start + 60_000)
     await expect(service.requestLeads(user, 'p1')).rejects.toThrow('update automatically')
-    expect(service.attachPoolToUser).toHaveBeenCalledTimes(2)
+    expect(service.attachPools).toHaveBeenCalledTimes(1)
   })
 
   it('attaches saved leads at once when the other platform is really fetched', async () => {
@@ -70,7 +70,7 @@ describe('search answered from saved posts', () => {
     pool.findUnique.mockResolvedValueOnce({ fetchedAt: new Date(start) }).mockResolvedValueOnce(null)
     const res = await service.requestLeads(user, 'p1')
     expect(res.platforms.map((p: any) => p.status)).toEqual(['ready', 'pending'])
-    expect(service.attachPoolToUser).toHaveBeenCalledTimes(1)
+    expect(service.attachPools).toHaveBeenCalledTimes(1)
     expect(queue.add).toHaveBeenCalledTimes(1)
   })
 })

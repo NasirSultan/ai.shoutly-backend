@@ -2,7 +2,7 @@ import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from
 import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { readDailySearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
+import { readDailySearch, readPendingSearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
 import { LeadFetchQueue } from './lead-fetch.queue'
 import { currentRunStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
@@ -12,6 +12,7 @@ import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, facebo
 import { ListLeadsDto } from './dto/list-leads.dto'
 import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
 import { copyCounts } from './spam-groups'
+import { byMatch, personKey, shareLeads, uniqueByKey, uniqueByPerson, visibleLeads } from './lead-selection'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 
 type AuthUser = LeadFinderUser
@@ -116,9 +117,8 @@ export class LeadFinderService {
         p.jobId = buildCachedJobId(this.queryKeyFor(profile, p.platform), readyAt)
       }
     } else {
-      for (const p of platforms) {
-        if (p.status === 'ready') await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, p.platform))
-      }
+      const saved = platforms.filter((p) => p.status === 'ready').map((p) => p.platform)
+      if (saved.length) await this.attachPools(user, profile, saved)
     }
 
     const ready = platforms.every((p) => p.status === 'ready')
@@ -155,7 +155,10 @@ export class LeadFinderService {
       const pool = await prisma.leadPool.findUnique({ where: { queryKey } })
       if (pool) {
         const stats = { heldBack: 0 }
-        const added = await this.attachPoolToUser(user, profile, queryKey, stats)
+        const added = await this.attachPools(user, profile, await this.settledPlatforms(user.id, profile, platform), {
+          platform,
+          stats,
+        })
         return {
           jobId,
           platform,
@@ -175,9 +178,8 @@ export class LeadFinderService {
     if (state === 'failed') {
       // Reddit/Facebook or the AI failed: show the most recent saved results,
       // marked "may be outdated" in the UI.
-      if (await prisma.leadPool.findUnique({ where: { queryKey } })) {
-        await this.attachPoolToUser(user, profile, queryKey)
-      }
+      // Its free places also go to the other platform once that is done.
+      await this.attachPools(user, profile, await this.settledPlatforms(user.id, profile, platform))
       return {
         jobId,
         platform,
@@ -205,7 +207,7 @@ export class LeadFinderService {
     // Possible spam is hidden unless asked for; every count below follows it.
     const spamFilter: Prisma.SocialRawPostWhereInput = { spamReason: q.spam === 'only' ? { not: null } : null }
     const where: Prisma.FinderLeadWhereInput = {
-      userId: user.id,
+      ...visibleLeads(user.id),
       ...(q.status ? { status: q.status } : {}),
       ...(q.profileId ? { profiles: { some: { profileId: q.profileId } } } : {}),
       rawPost: { ...rawPost, ...spamFilter },
@@ -333,73 +335,125 @@ export class LeadFinderService {
   }
 
   /**
-   * Turns the cached posts of one query into this user's leads: genuine leads
-   * above the score threshold, minus the profile's exclusion words. Existing
-   * leads are never reset (status stays Replied/Dismissed), and cross-posts
-   * collapse into one lead through the (userId, dedupeKey) unique key.
+   * The profile's platforms whose search is over: the given one, plus the
+   * others unless their part of the user's current search is still running.
    */
-  /** `stats.heldBack`: buyers found but not added because this run's limit was reached (they come in a later run). */
-  private async attachPoolToUser(
+  private async settledPlatforms(userId: string, profile: SearchProfile, done: LeadPlatform): Promise<LeadPlatform[]> {
+    const pending = await readPendingSearch(this.redis, userId)
+    const settled: LeadPlatform[] = []
+    for (const platform of profile.platforms) {
+      if (platform !== done) {
+        const queryKey = this.queryKeyFor(profile, platform)
+        const jobId = pending?.jobIds.find((id) => queryKeyFromJobId(id) === queryKey)
+        if (jobId) {
+          const readyAt = cachedReadyAt(jobId)
+          const running = readyAt !== null ? Date.now() < readyAt : (await this.fetchState(jobId)) === 'running'
+          if (running) continue
+        }
+      }
+      settled.push(platform)
+    }
+    return settled
+  }
+
+  /**
+   * Turns the saved posts of the given platforms into this user's leads: only
+   * people directly asking to buy or hire (never advice posts), one lead per
+   * person, minus the profile's exclusion words. Existing leads are never
+   * reset (status stays Replied/Dismissed).
+   *
+   * Up to `maxNewLeads` per automatic run (9 AM / 9 PM IST), shared equally
+   * between the platforms so one can't use up the other's places. Places a
+   * platform can't fill go to the other, once `platforms` has all of them.
+   *
+   * `report.stats.heldBack`: buyers of `report.platform` not added because the
+   * limit was reached (they come in a later run).
+   */
+  private async attachPools(
     user: AuthUser,
     profile: SearchProfile,
-    queryKey: string,
-    stats?: { heldBack: number },
+    platforms: LeadPlatform[],
+    report?: { platform: LeadPlatform; stats: { heldBack: number } },
   ): Promise<number> {
     const userId = user.id
     const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
-    // Up to `maxNewLeads` per automatic run (9 AM / 9 PM IST), both platforms
-    // together. A manual search counts towards the run window it falls in.
-    // Possible spam doesn't use up the user's leads.
-    const newThisRun = await prisma.finderLead.count({
-      where: { userId, createdAt: { gte: currentRunStart() }, rawPost: { spamReason: null } },
-    })
+    const allDone = profile.platforms.every((p) => platforms.includes(p))
     // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
-    const room = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : Math.max(maxNewLeads - newThisRun, 0)
-    let added = await this.attachTeamPicks(userId, profile, room)
-    const select = rankedPostSelect(queryKey)
+    const max = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : maxNewLeads
+
+    const alreadyNew = await this.newThisRun(userId)
+    let added = await this.attachTeamPicks(userId, profile, Math.max(max - alreadyNew.length, 0))
+    const used = added ? await this.newThisRun(userId) : alreadyNew
+
     const exclusions = normalizeTerms(profile.exclusions)
     const notExcluded = (p: { title: string | null; body: string }) =>
       !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions)
+    const searches = platforms.map((platform) => {
+      const queryKey = this.queryKeyFor(profile, platform)
+      return {
+        platform,
+        queryKey,
+        select: rankedPostSelect(queryKey),
+        leadPosts: {
+          poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
+          directRequest: true,
+          // Strict: a direct request counts even without buying details.
+          ...(profile.strict
+            ? { classification: { not: 'TANGENTIAL_MENTION' as const } }
+            : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
+        } satisfies Prisma.SocialRawPostWhereInput,
+      }
+    })
 
-    const leadPosts: Prisma.SocialRawPostWhereInput = {
-      poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
-      // Strict: a direct request counts even without buying details; nothing else does.
-      ...(profile.strict
-        ? { directRequest: true, classification: { not: 'TANGENTIAL_MENTION' as const } }
-        : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
+    const owned = await this.ownedLeads(userId)
+    const known: SelectedPost[] = []
+    const fresh: { platform: LeadPlatform; posts: SelectedPost[] }[] = []
+    for (const { platform, select, leadPosts } of searches) {
+      const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
+      const kept = posts.filter(notExcluded)
+      // Posts the user already has take no room, they only get linked to this profile.
+      known.push(...kept.filter((p) => owned.keys.has(p.dedupeKey)))
+      fresh.push({ platform, posts: newPeople(kept, owned) })
     }
-    const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
-    const ownedBefore = await this.ownedKeys(userId)
-    const kept = posts.filter(notExcluded)
-    // Posts the user already has take no room, they only get linked to this profile.
-    const known = kept.filter((p) => ownedBefore.has(p.dedupeKey))
-    const fresh = uniqueByKey(kept.filter((p) => !ownedBefore.has(p.dedupeKey)).sort(byMatch))
-    const best = fresh.slice(0, Math.max(room - added, 0))
-    if (stats) stats.heldBack = fresh.length - best.length
+    const best = shareLeads(fresh, used, max, profile.platforms.length, allDone)
+    if (report) {
+      const chosen = new Set(best.map((p) => p.id))
+      const own = fresh.find((f) => f.platform === report.platform)
+      report.stats.heldBack = (own?.posts ?? []).filter((p) => !chosen.has(p.id)).length
+    }
     added += await this.createLeads(userId, profile.id, [...known, ...best])
 
-    // Fewer than `minLeads` open leads: top up with the best genuine leads
-    // that missed the score thresholds (shown as "lower match" in the list).
-    const open = await prisma.finderLead.count({ where: { userId, status: { not: 'DISMISSED' } } })
-    if (!profile.strict && open < minLeads && added < room) {
-      const ownedKeys = await this.ownedKeys(userId)
-      const candidates = await prisma.socialRawPost.findMany({
-        where: {
-          poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
-          classification: 'GENUINE_LEAD',
-          spamReason: null,
-        },
-        select,
-      })
-      const fill = candidates
-        .filter((p) => !ownedKeys.has(p.dedupeKey) && notExcluded(p))
-        .sort(byMatch)
-      const unique = uniqueByKey(fill).slice(0, Math.min(minLeads - open, room - added))
-      added += await this.createLeads(userId, profile.id, unique)
+    // Fewer than `minLeads` open leads: top up with the best buyers that
+    // missed the score thresholds (shown as "lower match" in the list).
+    const room = max - alreadyNew.length - added
+    if (!profile.strict && allDone && room > 0) {
+      const open = await prisma.finderLead.count({ where: { AND: [visibleLeads(userId), { status: { not: 'DISMISSED' } }] } })
+      if (open < minLeads) {
+        const ownedNow = await this.ownedLeads(userId)
+        const candidates: SelectedPost[] = []
+        for (const { queryKey, select } of searches) {
+          const posts = await prisma.socialRawPost.findMany({
+            where: {
+              poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
+              classification: 'GENUINE_LEAD',
+              directRequest: true,
+              spamReason: null,
+            },
+            select,
+          })
+          candidates.push(...posts.filter(notExcluded))
+        }
+        const fill = newPeople(candidates, ownedNow).slice(0, Math.min(minLeads - open, room))
+        added += await this.createLeads(userId, profile.id, fill)
+      }
     }
+
     // Possible spam that would otherwise be a lead goes to the hidden
     // "possible spam" view, outside the daily limit and the "N new" count.
-    const spamAdded = await this.attachPossibleSpam(userId, profile.id, leadPosts, select, notExcluded)
+    let spamAdded = 0
+    for (const { select, leadPosts } of searches) {
+      spamAdded += await this.attachPossibleSpam(userId, profile.id, leadPosts, select, notExcluded)
+    }
 
     // New leads start as UNKNOWN; place them against the business location
     // (no location set: UNKNOWN is already right).
@@ -407,6 +461,19 @@ export class LeadFinderService {
       await recomputeLocationMatches(userId, profile.placeNames)
     }
     return added
+  }
+
+  /**
+   * Platform of each lead the user got since the last automatic run started.
+   * A manual search counts towards the run window it falls in; possible spam
+   * and hidden leads don't use up the user's places.
+   */
+  private async newThisRun(userId: string): Promise<LeadPlatform[]> {
+    const leads = await prisma.finderLead.findMany({
+      where: { AND: [visibleLeads(userId), { createdAt: { gte: currentRunStart() }, rawPost: { spamReason: null } }] },
+      select: { rawPost: { select: { platform: true } } },
+    })
+    return leads.map((l) => l.rawPost.platform)
   }
 
   private async attachPossibleSpam(
@@ -418,14 +485,21 @@ export class LeadFinderService {
   ): Promise<number> {
     const spam = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: { not: null } }, select })
     if (!spam.length) return 0
-    const owned = await this.ownedKeys(userId)
-    const fresh = uniqueByKey(spam.filter((p) => !owned.has(p.dedupeKey) && notExcluded(p)).sort(byMatch))
+    const owned = await this.ownedLeads(userId)
+    const fresh = uniqueByKey(spam.filter((p) => !owned.keys.has(p.dedupeKey) && notExcluded(p)).sort(byMatch))
     return this.createLeads(userId, profileId, fresh.slice(0, MAX_SPAM_LEADS_PER_SEARCH))
   }
 
-  private async ownedKeys(userId: string): Promise<Set<string>> {
-    const owned = await prisma.finderLead.findMany({ where: { userId }, select: { dedupeKey: true } })
-    return new Set(owned.map((l) => l.dedupeKey))
+  /** What the user already has, hidden and dismissed leads included: post keys and the people who wrote them. */
+  private async ownedLeads(userId: string): Promise<OwnedLeads> {
+    const leads = await prisma.finderLead.findMany({
+      where: { userId },
+      select: { dedupeKey: true, rawPost: { select: { platform: true, author: true, authorUrl: true } } },
+    })
+    return {
+      keys: new Set(leads.map((l) => l.dedupeKey)),
+      people: new Set(leads.flatMap((l) => personKey(l.rawPost) ?? [])),
+    }
   }
 
   /** Posts our team picked for this user, when the search is about the same topic. */
@@ -441,11 +515,11 @@ export class LeadFinderService {
       orderBy: { createdAt: 'asc' },
     })
     if (!picks.length) return 0
-    const owned = await this.ownedKeys(userId)
+    const owned = await this.ownedLeads(userId)
     const posts = picks
       .filter((p) => matchesTopic(p.topics, [...profile.topicKeywords, ...profile.keywords]))
       .map((p) => p.rawPost)
-      .filter((p) => !owned.has(p.dedupeKey))
+      .filter((p) => !owned.keys.has(p.dedupeKey))
     return this.createLeads(userId, profile.id, uniqueByKey(posts).slice(0, room))
   }
 
@@ -581,11 +655,7 @@ export class LeadFinderService {
 
   /** Turns whatever is saved for the profile's searches into the user's leads. */
   private async attachSavedPools(user: AuthUser, profile: SearchProfile): Promise<number> {
-    let added = 0
-    for (const platform of profile.platforms) {
-      added += await this.attachPoolToUser(user, profile, this.queryKeyFor(profile, platform))
-    }
-    return added
+    return this.attachPools(user, profile, profile.platforms)
   }
 
   private async getOwnedProfile(userId: string, profileId: string) {
@@ -636,14 +706,17 @@ function snippet(body: string, max = 320) {
   return clean.length > max ? `${clean.slice(0, max).trimEnd()}…` : clean
 }
 
-/** Best relevance first, then intent. */
-function byMatch(a: RankedPost, b: RankedPost): number {
-  return (b.poolLinks[0]?.relevance ?? 0) - (a.poolLinks[0]?.relevance ?? 0) || b.intentScore - a.intentScore
+interface OwnedLeads {
+  keys: Set<string>
+  people: Set<string>
 }
 
-interface RankedPost {
-  intentScore: number
-  poolLinks: { relevance: number }[]
+type SelectedPost = Prisma.SocialRawPostGetPayload<{ select: ReturnType<typeof rankedPostSelect> }>
+
+/** Best match first, one post per person, without posts or people the user already has. */
+function newPeople(posts: SelectedPost[], owned: OwnedLeads): SelectedPost[] {
+  const fresh = posts.filter((p) => !owned.keys.has(p.dedupeKey) && !owned.people.has(personKey(p) ?? ''))
+  return uniqueByPerson(uniqueByKey(fresh.sort(byMatch)))
 }
 
 /** The post fields used to rank and create leads from one query's posts. */
@@ -651,17 +724,14 @@ function rankedPostSelect(queryKey: string) {
   return {
     id: true,
     dedupeKey: true,
+    platform: true,
+    author: true,
+    authorUrl: true,
     intentScore: true,
     title: true,
     body: true,
     poolLinks: { where: { queryKey }, select: { relevance: true } },
   } satisfies Prisma.SocialRawPostSelect
-}
-
-/** Cross-posts share a dedupeKey: keeps the first per key so counts are right. */
-function uniqueByKey<T extends { dedupeKey: string }>(posts: T[]): T[] {
-  const seen = new Set<string>()
-  return posts.filter((p) => !seen.has(p.dedupeKey) && !!seen.add(p.dedupeKey))
 }
 
 /** True when any search keyword contains one of the topics as whole words. */

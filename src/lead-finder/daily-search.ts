@@ -129,6 +129,16 @@ export async function setPendingSearch(redis: RedisService, userId: string, jobI
   }
 }
 
+/** The user's current search, without marking it as counted. */
+export async function readPendingSearch(redis: RedisService, userId: string): Promise<PendingSearch | null> {
+  try {
+    const value = await redis.getClient().get(pendingSearchKey(userId))
+    return value ? (JSON.parse(String(value)) as PendingSearch) : null
+  } catch {
+    return null
+  }
+}
+
 export async function takePendingSearch(redis: RedisService, userId: string): Promise<PendingSearch | null> {
   try {
     const client = redis.getClient()
