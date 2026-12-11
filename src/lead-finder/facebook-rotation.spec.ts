@@ -28,11 +28,14 @@ describe('Facebook phrase rotation', () => {
 })
 
 describe('buyer phrase per keyword', () => {
-  it('uses the AI phrase, or "need <keyword>" when it is missing or odd', () => {
-    expect(buyerPhrasesFor(['Web Developer', 'local seo', 'meta ads'], ['need a web developer', 'x', 42])).toEqual([
-      'need a web developer',
-      'need local seo',
-      'need meta ads',
+  it('uses the AI phrase, or asks for a recommendation when it is missing or odd', () => {
+    expect(
+      buyerPhrasesFor(['Web Developer', 'local seo', 'meta ads', 'looking for pmp training'], ['i need help with my website', 'x', 42]),
+    ).toEqual([
+      'i need help with my website',
+      'can anyone recommend local seo',
+      'can anyone recommend meta ads',
+      'looking for pmp training',
     ])
   })
 })
