@@ -8,8 +8,10 @@ import { LeadFinderService } from '../lead-finder/lead-finder.service'
 import { prisma } from '../lib/prisma'
 import { AutopostService } from '../outstand/autopost.service'
 import { SearchProfilesService } from '../search-profiles/search-profiles.service'
-import { readKeywords, USER_KEYWORD_MAX } from '../website-watcher/website-watcher.util'
-import { DEMO_DAYS, DEMO_EMAIL_DOMAIN, DEMO_MAX_LEADS, isDemoExpired } from './demo'
+import { WebsiteWatcherService } from '../website-watcher/website-watcher.service'
+import { readKeywords, readTargetAudiences, USER_KEYWORD_MAX } from '../website-watcher/website-watcher.util'
+import { DEMO_DAYS, DEMO_EMAIL_DOMAIN, DEMO_MAX_LEADS, isDemoExpired, readDemoSearchedAt } from './demo'
+import { AnalyseBusinessDto } from './dto/analyse-business.dto'
 import { CreateDemoAccountDto } from './dto/create-demo-account.dto'
 import { ListDemoAccountsDto } from './dto/list-demo-accounts.dto'
 
@@ -17,6 +19,8 @@ import { ListDemoAccountsDto } from './dto/list-demo-accounts.dto'
 const LETTERS = 'abcdefghjkmnpqrstuvwxyz'
 const PASSWORD_CHARS = `${LETTERS}ABCDEFGHJKMNPQRSTUVWXYZ23456789`
 const EMAIL_CHARS = `${LETTERS}23456789`
+
+const SEARCH_USED_MESSAGE = 'The demo search is already used, so the business and keywords can no longer be changed.'
 
 const randomText = (chars: string, length: number) =>
   Array.from({ length }, () => chars[randomInt(chars.length)]).join('')
@@ -30,6 +34,12 @@ const demoSelect = {
   demoExpiresAt: true,
   demoSearchedAt: true,
   watcherKeywords: true,
+  watcherSource: true,
+  watcherWebsite: true,
+  websiteSnapshots: { select: { url: true, summary: true, audience: true, keywords: true, lastCheckedAt: true } },
+  businessDescription: {
+    select: { description: true, summary: true, audience: true, keywords: true, analyzedAt: true },
+  },
   _count: { select: { finderLeads: true } },
 } satisfies Prisma.UserSelect
 
@@ -44,6 +54,7 @@ export class DemoAccountsService {
     private readonly searchProfiles: SearchProfilesService,
     private readonly autopost: AutopostService,
     private readonly auditLog: AuditLogService,
+    private readonly websiteWatcher: WebsiteWatcherService,
   ) {}
 
   /** The password is only in this response: the database keeps its hash. */
@@ -116,33 +127,14 @@ export class DemoAccountsService {
     const keywords = readKeywords(rawKeywords, USER_KEYWORD_MAX)
     if (!keywords) throw new BadRequestException('Keep at least 1 keyword.')
 
-    const demo = await prisma.user.findFirst({
-      where: { id, isDemo: true },
-      select: { role: true, demoExpiresAt: true, searchProfiles: { where: { auto: true }, select: { id: true } } },
-    })
-    if (!demo) throw new NotFoundException('Demo account not found')
-    if (isDemoExpired({ isDemo: true, demoExpiresAt: demo.demoExpiresAt })) {
-      throw new ConflictException('This demo account has expired.')
-    }
-
-    const demoUser = { id, role: demo.role, isDemo: true }
-    if ((await this.leadFinder.settleDemoSearch(demoUser)) === 'running') {
-      throw new ConflictException("The client's lead search is running. Try again when it finishes.")
-    }
+    await this.assertEditable(id)
     // Checked in the update itself: the search may have just been counted.
     const { count } = await prisma.user.updateMany({
       where: { id, isDemo: true, demoSearchedAt: null },
       data: { watcherKeywords: keywords },
     })
-    if (!count) throw new ConflictException('The demo search is already used, so keywords can no longer be changed.')
-
-    // The client may have Lead Finder open already: make their next search use
-    // the new keywords. If this fails, reopening Lead Finder does the same.
-    if (demo.searchProfiles.length) {
-      await this.searchProfiles
-        .syncAutoProfile(demoUser)
-        .catch((err) => this.logger.warn(`Demo ${id}: could not refresh the search profile: ${(err as Error).message}`))
-    }
+    if (!count) throw new ConflictException(SEARCH_USED_MESSAGE)
+    await this.refreshSearchProfile(id)
 
     this.auditLog.log({
       actor,
@@ -150,6 +142,56 @@ export class DemoAccountsService {
       targetType: 'User',
       targetId: id,
       after: { keywords },
+      ip,
+    })
+    const user = await prisma.user.findUniqueOrThrow({ where: { id }, select: demoSelect })
+    return this.toItem(user)
+  }
+
+  /**
+   * Analyses the client's website or description and saves it in their account,
+   * so their Website Analysis page is filled and Lead Finder knows the business.
+   * Keywords the admin or client chose stay; a list that is empty or still the
+   * previous analysis's own suggestions is replaced by the new suggestions.
+   */
+  async analyse(id: string, dto: AnalyseBusinessDto, actor: AuditActor, ip?: string) {
+    const website = dto.website?.trim()
+    const description = dto.description?.trim()
+    if (!website === !description) {
+      throw new BadRequestException("Send the client's website or a description of the business, not both.")
+    }
+
+    // Before paying for the analysis, and again after it: it takes a while, and
+    // the client may have started their search meanwhile.
+    await this.assertEditable(id)
+    const analysis = await this.websiteWatcher.analyseBusiness(website ? { website } : { description: description! })
+    await this.assertEditable(id)
+
+    const before = await prisma.user.findUniqueOrThrow({ where: { id }, select: demoSelect })
+    const current = readKeywords(before.watcherKeywords, USER_KEYWORD_MAX)
+    const suggestedBefore = this.toAnalysis(before)?.suggestedKeywords
+    const untouched = !current || JSON.stringify(current) === JSON.stringify(suggestedBefore)
+
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.user.updateMany({
+        where: { id, isDemo: true, demoSearchedAt: null },
+        data: {
+          watcherSource: analysis.source,
+          watcherWebsite: analysis.website,
+          ...(untouched ? { watcherKeywords: analysis.keywords } : {}),
+        },
+      })
+      if (!count) throw new ConflictException(SEARCH_USED_MESSAGE)
+      await this.websiteWatcher.saveBusinessAnalysis(tx, id, analysis)
+    })
+    await this.refreshSearchProfile(id)
+
+    this.auditLog.log({
+      actor,
+      action: 'DEMO_ACCOUNT_ANALYSED',
+      targetType: 'User',
+      targetId: id,
+      after: { source: analysis.source, website: analysis.website },
       ip,
     })
     const user = await prisma.user.findUniqueOrThrow({ where: { id }, select: demoSelect })
@@ -189,6 +231,39 @@ export class DemoAccountsService {
     return { success: true, id }
   }
 
+  /** Only an active demo with no search running can be changed. "Already used" is checked in each update. */
+  private async assertEditable(id: string) {
+    const demo = await prisma.user.findFirst({
+      where: { id, isDemo: true },
+      select: { role: true, demoExpiresAt: true },
+    })
+    if (!demo) throw new NotFoundException('Demo account not found')
+    if (isDemoExpired({ isDemo: true, demoExpiresAt: demo.demoExpiresAt })) {
+      throw new ConflictException('This demo account has expired.')
+    }
+    if ((await this.leadFinder.settleDemoSearch({ id, role: demo.role, isDemo: true })) === 'running') {
+      throw new ConflictException("The client's lead search is running. Try again when it finishes.")
+    }
+    // Settling may just have counted the search.
+    if (await readDemoSearchedAt(id)) throw new ConflictException(SEARCH_USED_MESSAGE)
+  }
+
+  /**
+   * The client may have Lead Finder open already: make their next search use
+   * the change. If this fails, reopening Lead Finder does the same.
+   */
+  private async refreshSearchProfile(id: string) {
+    try {
+      const profile = await prisma.searchProfile.findFirst({
+        where: { userId: id, auto: true },
+        select: { user: { select: { role: true } } },
+      })
+      if (profile) await this.searchProfiles.syncAutoProfile({ id, role: profile.user.role, isDemo: true })
+    } catch (err) {
+      this.logger.warn(`Demo ${id}: could not refresh the search profile: ${(err as Error).message}`)
+    }
+  }
+
   /**
    * A client who closed the page during their search isn't there to have it
    * counted, so it is counted here. Keeps "PENDING" in the list true.
@@ -207,6 +282,33 @@ export class DemoAccountsService {
     )
   }
 
+  /** The saved analysis the client's account uses now; null = none yet. */
+  private toAnalysis(user: DemoUser) {
+    const described = user.businessDescription
+    if (user.watcherSource === 'DESCRIPTION' && described) {
+      return {
+        source: 'DESCRIPTION' as const,
+        website: null,
+        description: described.description,
+        summary: described.summary,
+        targetAudiences: readTargetAudiences(described.audience) ?? [],
+        suggestedKeywords: readKeywords(described.keywords) ?? [],
+        analysedAt: described.analyzedAt,
+      }
+    }
+    const snapshot = user.websiteSnapshots.find((s) => s.url === user.watcherWebsite)
+    if (!snapshot) return null
+    return {
+      source: 'WEBSITE' as const,
+      website: snapshot.url,
+      description: null,
+      summary: snapshot.summary,
+      targetAudiences: readTargetAudiences(snapshot.audience) ?? [],
+      suggestedKeywords: readKeywords(snapshot.keywords) ?? [],
+      analysedAt: snapshot.lastCheckedAt,
+    }
+  }
+
   private toItem(user: DemoUser) {
     const expired = isDemoExpired(user)
     return {
@@ -214,6 +316,7 @@ export class DemoAccountsService {
       name: user.name,
       email: user.email,
       keywords: readKeywords(user.watcherKeywords, USER_KEYWORD_MAX) ?? [],
+      analysis: this.toAnalysis(user),
       createdAt: user.createdAt,
       expiresAt: user.demoExpiresAt,
       status: expired ? ('EXPIRED' as const) : ('ACTIVE' as const),

@@ -48,6 +48,14 @@ interface RequestUser {
   isDemo?: boolean
 }
 
+/** An analysis an admin ran for another user, not saved yet. `text` is what was analysed. */
+export interface BusinessAnalysis extends Pick<WebsiteAnalysis, 'summary' | 'targetAudiences' | 'keywords'> {
+  source: 'WEBSITE' | 'DESCRIPTION'
+  /** null when the source is a description */
+  website: string | null
+  text: string
+}
+
 @Injectable()
 export class WebsiteWatcherService {
   private readonly logger = new Logger(WebsiteWatcherService.name)
@@ -263,6 +271,47 @@ export class WebsiteWatcherService {
       ...result,
       keywords: await this.keepOrSeedUserKeywords(user, result.suggestedKeywords),
       checksLeftToday: isAdmin ? null : await this.checksLeftToday(user.id),
+    }
+  }
+
+  // Admin only (demo accounts): analyses the client's website or description.
+  // Saves nothing and doesn't touch the client's daily check.
+  async analyseBusiness(input: { website: string } | { description: string }): Promise<BusinessAnalysis> {
+    if ('description' in input) {
+      const text = input.description.trim()
+      if (text.length < DESCRIPTION_MIN_LENGTH) {
+        throw new BadRequestException(`Describe the business in at least ${DESCRIPTION_MIN_LENGTH} characters.`)
+      }
+      const { summary, targetAudiences, keywords } = await this.analyze(text, undefined, 'description')
+      return { source: 'DESCRIPTION', website: null, text, summary, targetAudiences, keywords }
+    }
+
+    const website = toOrigin(input.website)
+    if (!website) {
+      throw new BadRequestException('Enter a valid website address, for example https://mybusiness.com.')
+    }
+    const apiKey = this.configService.get<string>('TAVILY_API_KEY')
+    if (!apiKey) throw new BadGatewayException('TAVILY_API_KEY is not configured')
+    const text = await this.extractContent(website, apiKey)
+    const { summary, targetAudiences, keywords } = await this.analyze(text)
+    return { source: 'WEBSITE', website, text, summary, targetAudiences, keywords }
+  }
+
+  // Saves it where the user's own checks are saved, so their Website Analysis
+  // page and Lead Finder use it. The caller sets the user's source and website.
+  async saveBusinessAnalysis(tx: Prisma.TransactionClient, userId: string, analysis: BusinessAnalysis) {
+    const now = new Date()
+    const result = { summary: analysis.summary, audience: analysis.targetAudiences, keywords: analysis.keywords }
+    if (analysis.website) {
+      const data = { ...result, content: analysis.text, lastChangedAt: now, lastCheckedAt: now }
+      await tx.websiteSnapshot.upsert({
+        where: { userId_url: { userId, url: analysis.website } },
+        create: { userId, url: analysis.website, ...data },
+        update: data,
+      })
+    } else {
+      const data = { ...result, description: analysis.text, analyzedAt: now }
+      await tx.businessDescription.upsert({ where: { userId }, create: { userId, ...data }, update: data })
     }
   }
 
