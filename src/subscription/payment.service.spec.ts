@@ -4,6 +4,7 @@ import { createHmac } from "crypto";
 const tx = {
   payment: { updateMany: jest.fn(), findUniqueOrThrow: jest.fn(), update: jest.fn() },
   subscription: { findFirst: jest.fn(), updateMany: jest.fn(), create: jest.fn() },
+  user: { updateMany: jest.fn() },
 };
 const mockPrisma = {
   payment: { create: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() },
@@ -103,6 +104,11 @@ describe("PaymentService", () => {
     expect(res.subscription).toEqual({ id: "sub-1" });
     expect(tx.subscription.create).toHaveBeenCalledTimes(1);
     expect(tx.payment.update).toHaveBeenCalledWith({ where: { id: "pay-row-1" }, data: { subscriptionId: "sub-1" } });
+    // Only demo accounts are touched: paying turns them into normal ones.
+    expect(tx.user.updateMany).toHaveBeenCalledWith({
+      where: { id: "user-1", isDemo: true },
+      data: { isDemo: false, demoExpiresAt: null },
+    });
   });
 
   it("starts an upgrade now instead of stacking it on the old plan's end date", async () => {

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import * as Brevo from '@sendinblue/client'
 import { MonitoringService } from '../monitoring/monitoring.service'
+import { isDemoEmail } from '../demo-accounts/demo'
 
 @Injectable()
 export class BrevoService {
@@ -26,6 +27,8 @@ export class BrevoService {
   // Every email goes through here so failed sends are counted for monitoring
   // (e.g. Brevo rejecting the server's IP). Errors are still thrown to the caller.
   private async send(email: Brevo.SendSmtpEmail) {
+    // Demo logins have made-up addresses: mail to them would only bounce.
+    if (email.to?.length && email.to.every((r) => isDemoEmail(r.email))) return
     try {
       return await this.apiInstance.sendTransacEmail(email)
     } catch (err) {

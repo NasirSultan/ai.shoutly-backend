@@ -30,6 +30,8 @@ export class JobsService {  // ← Add implements OnModuleInit
         where: {
           postTime: { lte: new Date() },
           status: 'SCHEDULED',
+          // Nothing is published for a demo account after it expires.
+          NOT: { user: { isDemo: true, demoExpiresAt: { lte: new Date() } } },
           user: {
             OR: [
               { socialAccounts: { some: { status: 'active', platform: { notIn: ['YOUTUBE', 'GOOGLE_BUSINESS', 'X', 'FACEBOOK', 'TIKTOK', 'BLUESKY'] } } } },

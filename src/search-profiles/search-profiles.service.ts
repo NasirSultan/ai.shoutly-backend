@@ -9,7 +9,8 @@ import { MonitoringService } from '../monitoring/monitoring.service'
 import { readKeywords, toOrigin, USER_KEYWORD_MAX } from '../website-watcher/website-watcher.util'
 import { LeadFinderUser, assertLeadFinderAccess } from '../lead-finder/lead-finder-access'
 import { normalizeTerms } from '../lead-finder/query-key'
-import { DailySearchState, readDailySearch } from '../lead-finder/daily-search'
+import { DailySearchState } from '../lead-finder/daily-search'
+import { readSearchState } from '../lead-finder/search-state'
 import { CreateSearchProfileDto, UpdateSearchProfileDto } from './dto/search-profile.dto'
 import { SetLocationDto } from './dto/set-location.dto'
 import { PlaceNames, normalizePlace, recomputeLocationMatches } from '../lead-finder/location'
@@ -232,13 +233,15 @@ export class SearchProfilesService {
     const isAdmin = user.role === 'SUPERADMIN'
     const [analysis, daily] = await Promise.all([
       this.loadWebsiteAnalysis(user.id),
-      readDailySearch(this.redisService, user.id, isAdmin),
+      readSearchState(this.redisService, user),
     ])
     const limits = { isAdmin, ...daily }
     const missing: AutoProfileState['missing'] = []
     if (!analysis) missing.push('keywords')
 
     const existing = await prisma.searchProfile.findFirst({ where: { userId: user.id, auto: true } })
+    // A demo's search is used: keep its profile and leads as they are.
+    if (user.isDemo && existing && daily.searchesLeftToday === 0) return this.toAutoState(existing, missing, limits)
     if (!analysis) {
       return { ready: false, missing, keywords: [], buyerPhrases: [], profile: null, ...limits }
     }

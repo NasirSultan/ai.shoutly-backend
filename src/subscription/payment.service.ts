@@ -183,6 +183,12 @@ export class PaymentService {
         data: { subscriptionId: subscription.id },
       });
 
+      // A demo account that pays becomes a normal account (no 3-day limit).
+      await tx.user.updateMany({
+        where: { id: payment.userId, isDemo: true },
+        data: { isDemo: false, demoExpiresAt: null },
+      });
+
       return subscription;
     });
   }

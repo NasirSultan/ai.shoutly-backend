@@ -29,6 +29,7 @@ import {
   WebsiteAnalysis,
 } from './website-watcher.util'
 import { DESCRIPTION_MIN_LENGTH } from './dto/describe-business.dto'
+import { readDemoSearchedAt } from '../demo-accounts/demo'
 
 const TAVILY_EXTRACT_URL = 'https://api.tavily.com/extract'
 const CHAT_MODEL = 'deepseek-chat'
@@ -44,6 +45,7 @@ const deepseek = new OpenAI({
 interface RequestUser {
   id: string
   role: string
+  isDemo?: boolean
 }
 
 @Injectable()
@@ -164,6 +166,11 @@ export class WebsiteWatcherService {
   async updateKeywords(requestUser: RequestUser, rawKeywords: string[]) {
     const keywords = readKeywords(rawKeywords, USER_KEYWORD_MAX)
     if (!keywords) throw new BadRequestException('Keep at least 1 keyword.')
+
+    // New keywords clear the open leads, and a demo has no second search to refill them.
+    if (requestUser.isDemo && (await readDemoSearchedAt(requestUser.id))) {
+      throw new ForbiddenException("Keywords can't be changed after the demo search has been used.")
+    }
 
     await this.loadUser(requestUser.id)
     await prisma.user.update({ where: { id: requestUser.id }, data: { watcherKeywords: keywords } })

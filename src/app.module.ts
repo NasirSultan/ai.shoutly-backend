@@ -44,6 +44,7 @@ import { MonitoringModule } from './monitoring/monitoring.module'
 import { AdminAgentModule } from './admin-agent/admin-agent.module'
 import { SearchProfilesModule } from './search-profiles/search-profiles.module'
 import { LeadFinderModule } from './lead-finder/lead-finder.module'
+import { DemoAccountsModule } from './demo-accounts/demo-accounts.module'
 
 @Module({
   imports: [ConfigModule.forRoot({ isGlobal: true }), EventEmitterModule.forRoot(),LogoOverlayModule, FacebookModule, LinkedInModule, YoutubeModule, GoogleBusinessModule, XModule, TiktokModule, BlueskyModule, IndustriesModule, AuthModule,
@@ -80,6 +81,7 @@ import { LeadFinderModule } from './lead-finder/lead-finder.module'
   // Lead Finder: Reddit/Facebook leads (paid plans)
   SearchProfilesModule,
   LeadFinderModule,
+  DemoAccountsModule,
 ],
   controllers: [AppController],
   providers: [

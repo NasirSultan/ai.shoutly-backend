@@ -5,6 +5,8 @@ import { prisma } from '../lib/prisma'
 export interface LeadFinderUser {
   id: string
   role?: string
+  /** Demo account: one search ever, 2 leads at most (src/demo-accounts) */
+  isDemo?: boolean
 }
 
 // Plans sold with Lead Finder. Starter is posting only; GROWTH is the legacy

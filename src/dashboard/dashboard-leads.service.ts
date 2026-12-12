@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { DailySearchState, readDailySearch } from '../lead-finder/daily-search'
+import { DailySearchState } from '../lead-finder/daily-search'
+import { readSearchState } from '../lead-finder/search-state'
 import { hasLeadFinderAccess, LEAD_FINDER_UPGRADE_MESSAGE, LeadFinderUser } from '../lead-finder/lead-finder-access'
 
 const DAY_MS = 24 * 3600 * 1000
@@ -53,7 +54,7 @@ export class DashboardLeadsService {
 
     const [allowed, daily, [{ data }]] = await Promise.all([
       hasLeadFinderAccess(user),
-      readDailySearch(this.redis, user.id, user.role === 'SUPERADMIN'),
+      readSearchState(this.redis, user),
       prisma.$queryRaw<Array<{ data: any }>>`
         SELECT json_build_object(
           'profileId', (
