@@ -98,7 +98,7 @@ export class LeadFinderAutoSearchService {
    * Returns true when a search was started.
    */
   async ensureCurrentRun(user: LeadFinderUser): Promise<boolean> {
-    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false') return false
+    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false' || user.isDemo) return false
     const slot = currentRunStart()
     const times = await readSearchTimes(this.redis, user.id)
     if (!times?.auto && !times?.lastManual) return false
@@ -153,6 +153,8 @@ export class LeadFinderAutoSearchService {
   private async eligibleUsers(): Promise<LeadFinderUser[]> {
     const candidates = await prisma.user.findMany({
       where: {
+        // Demo accounts get one manual search, never automatic ones.
+        isDemo: false,
         OR: [
           { subscriptions: { some: { isActive: true, isTrial: false, plan: { in: PAID_PLANS } } } },
           { role: 'SUPERADMIN', searchProfiles: { some: { active: true } } },

@@ -220,7 +220,7 @@ export class CalendarService {
    const [user, subscription] = await Promise.all([
      prisma.user.findUnique({
        where: { id: userId },
-       select: { subIndustryId: true, timezone: true }
+       select: { subIndustryId: true, timezone: true, isDemo: true }
      }),
      prisma.subscription.findFirst({
        where: { userId, isActive: true, expiresAt: { gt: new Date() } },
@@ -247,7 +247,8 @@ export class CalendarService {
     const trialDaysLeft = subscription.expiresAt
       ? Math.ceil((subscription.expiresAt.getTime() - Date.now()) / (24 * 60 * 60 * 1000))
       : TRIAL_DAYS
-    const totalDays = subscription.isTrial
+    // A demo account's plan ends with the demo, so it is limited the same way.
+    const totalDays = subscription.isTrial || user.isDemo
       ? Math.min(TRIAL_DAYS, Math.max(1, trialDaysLeft))
       : 31
 

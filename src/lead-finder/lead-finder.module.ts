@@ -33,5 +33,7 @@ import { RedditSource } from './sources/reddit.source'
     RedditSource,
     FacebookSource,
   ],
+  // Used by the demo accounts list to count finished demo searches.
+  exports: [LeadFinderService],
 })
 export class LeadFinderModule {}

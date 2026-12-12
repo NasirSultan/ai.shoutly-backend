@@ -70,9 +70,12 @@ export class SubscriptionService {
     const { page, limit, search, status, plan } = opts;
     const skip = (page - 1) * limit;
 
-    const where: Record<string, any> = {};
+    // Demo accounts' free plans are not payments.
+    const notDemo = { user: { isDemo: false } };
+    const where: Record<string, any> = { ...notDemo };
     if (search) {
       where.user = {
+        isDemo: false,
         OR: [
           { name: { contains: search, mode: "insensitive" } },
           { email: { contains: search, mode: "insensitive" } },
@@ -94,8 +97,8 @@ export class SubscriptionService {
           skip,
           take: limit,
         }),
-        prisma.subscription.count(),
-        prisma.subscription.count({ where: { isActive: true } }),
+        prisma.subscription.count({ where: notDemo }),
+        prisma.subscription.count({ where: { isActive: true, ...notDemo } }),
         prisma.subscription.count({ where: { isTrial: true } }),
         prisma.subscription.aggregate({
           where: { isTrial: false },
@@ -139,9 +142,10 @@ export class SubscriptionService {
   }) {
     const { search, status, plan } = opts;
 
-    const where: Record<string, any> = {};
+    const where: Record<string, any> = { user: { isDemo: false } };
     if (search) {
       where.user = {
+        isDemo: false,
         OR: [
           { name: { contains: search, mode: "insensitive" } },
           { email: { contains: search, mode: "insensitive" } },

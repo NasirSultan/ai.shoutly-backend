@@ -1,6 +1,7 @@
 import { Injectable, CanActivate, ExecutionContext, UnauthorizedException } from '@nestjs/common'
 import { JwtService } from '@nestjs/jwt'
 import { prisma } from '../../lib/prisma'
+import { isDemoExpired } from '../../demo-accounts/demo'
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -21,14 +22,17 @@ export class AuthGuard implements CanActivate {
       }
       const user = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { isActive: true },
+        select: { isActive: true, isDemo: true, demoExpiresAt: true },
       })
       if (!user?.isActive) throw new UnauthorizedException('Account is inactive')
+      if (isDemoExpired(user)) throw new UnauthorizedException('Demo account expired')
       // dynamically add user to request
       request.user = {
         id: payload.sub,
         email: payload.email,
         role: payload.role,
+        // Only set for demo accounts (src/demo-accounts)
+        ...(user.isDemo ? { isDemo: true, demoExpiresAt: user.demoExpiresAt } : {}),
       }
       return true
     } catch (err) {

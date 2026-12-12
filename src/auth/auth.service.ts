@@ -12,6 +12,7 @@ import { AuditLogService } from '../audit-log/audit-log.service'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { UserSignedUpEvent } from '../events/user-signed-up.event'
 import { startTrialIfNew } from '../subscription/trial'
+import { DEMO_EXPIRED_MESSAGE, isDemoExpired } from '../demo-accounts/demo'
 
 @Injectable()
 export class AuthService {
@@ -207,6 +208,8 @@ async login(email: string, password: string) {
 
   await client.del(key)
 
+  if (isDemoExpired(user)) throw new BadRequestException(DEMO_EXPIRED_MESSAGE)
+
   this.auditLogService.log({
     actor: { id: user.id, email: user.email, name: user.name },
     action: 'USER_LOGIN_SUCCESS',
@@ -299,6 +302,7 @@ async refreshToken(token: string) {
 
   const user = await this.prisma.user.findUnique({ where: { id: payload.sub } })
   if (!user || user.refreshToken !== token) throw new UnauthorizedException('Invalid refresh token')
+  if (isDemoExpired(user)) throw new UnauthorizedException(DEMO_EXPIRED_MESSAGE)
 
   const newPayload = { sub: user.id, email: user.email, role: user.role }
 

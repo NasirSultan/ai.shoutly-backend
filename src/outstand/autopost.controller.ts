@@ -209,6 +209,12 @@ export class AutopostController {
   @UseGuards(AuthGuard)
   schedulePost(@Req() req, @Body() dto: SchedulePostDto) {
     const userId = req.user.id;
+    // These posts are handed to the platform now, so a demo account's must fit
+    // inside the demo: they can't be stopped when it expires.
+    const demoEnd: Date | undefined = req.user.isDemo ? req.user.demoExpiresAt : undefined;
+    if (demoEnd && dto.posts.some((p) => new Date(p.scheduledAt) > demoEnd)) {
+      throw new BadRequestException('Demo accounts can only schedule posts before the demo ends.');
+    }
     return this.autopostService.scheduleForLater(userId, dto);
   }
 

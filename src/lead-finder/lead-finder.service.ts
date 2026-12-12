@@ -2,7 +2,7 @@ import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from
 import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { readDailySearch, readPendingSearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
+import { readPendingSearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
 import { LeadFetchQueue } from './lead-fetch.queue'
 import { currentRunStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
@@ -14,6 +14,8 @@ import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMat
 import { copyCounts } from './spam-groups'
 import { byMatch, personKey, shareLeads, uniqueByKey, uniqueByPerson, visibleLeads } from './lead-selection'
 import { UpdateLeadDto } from './dto/update-lead.dto'
+import { readSearchState } from './search-state'
+import { DEMO_MAX_LEADS, DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
 
 type AuthUser = LeadFinderUser
 
@@ -48,18 +50,19 @@ export class LeadFinderService {
     // Each fetch costs Apify runs and AI calls, so it is checked here, not only in the UI.
     await assertLeadFinderAccess(user)
     const profile = await this.getOwnedProfile(user.id, profileId)
-    const isAdmin = user.role === 'SUPERADMIN'
     // An earlier search that finished after the page was closed still counts.
-    const settled = await this.settlePendingSearch(user.id)
-    const daily = await readDailySearch(this.redis, user.id, isAdmin)
+    const settled = await this.settlePendingSearch(user)
+    const daily = await readSearchState(this.redis, user)
     if (daily.searchesLeftToday === 0) {
       // The page may have been closed before the search was shown: save its leads now.
       if (settled) await this.attachSavedPools(user, profile)
+      if (user.isDemo) throw new HttpException(DEMO_SEARCH_USED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS)
       throw new HttpException(
         'Your leads update automatically at 9 AM and 9 PM (IST). New leads will appear here after the next update.',
         HttpStatus.TOO_MANY_REQUESTS,
       )
     }
+    if (user.isDemo) await this.assertNoOtherDemoSearch(user.id, profile)
     await this.limits.takeUserFetch(user.id)
 
     const { freshMinutes } = leadFinderConfig()
@@ -124,7 +127,7 @@ export class LeadFinderService {
     const ready = platforms.every((p) => p.status === 'ready')
     // Fresh cached results are a successful search too. A pending one counts
     // when its job completes (getFetchStatus); a failed one never counts.
-    const searchedAt = ready ? await recordDailySearch(this.redis, user.id) : null
+    const searchedAt = ready ? await this.recordSearch(user) : null
     if (!ready) {
       const jobIds = platforms.flatMap((p) => (p.status === 'pending' && p.jobId ? [p.jobId] : []))
       await setPendingSearch(this.redis, user.id, jobIds)
@@ -169,7 +172,7 @@ export class LeadFinderService {
           leadsHeldBack: stats.heldBack,
           lastFetchedAt: pool.fetchedAt.toISOString(),
           // The search succeeded: today's search is now used.
-          searchedAt: await recordDailySearch(this.redis, user.id),
+          searchedAt: await this.recordSearch(user),
         }
       }
       if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Search failed. Please try again in a moment.' }
@@ -334,6 +337,56 @@ export class LeadFinderService {
     return prisma.finderLead.update({ where: { id }, data })
   }
 
+  /** Marks the user's search as used. Only called when it succeeded. */
+  private async recordSearch(user: AuthUser, at = new Date()): Promise<string> {
+    if (user.isDemo) await recordDemoSearch(user.id, at)
+    return recordDailySearch(this.redis, user.id, at)
+  }
+
+  /** A demo's one search can't be started for several profiles at the same time. */
+  private async assertNoOtherDemoSearch(userId: string, profile: SearchProfile) {
+    const pending = await readPendingSearch(this.redis, userId)
+    if (!pending) return
+    const own = new Set(profile.platforms.map((p) => this.queryKeyFor(profile, p)))
+    if (pending.jobIds.some((id) => !own.has(queryKeyFromJobId(id)))) {
+      throw new HttpException('Your lead search is still running. Please wait for it to finish.', HttpStatus.TOO_MANY_REQUESTS)
+    }
+  }
+
+  /**
+   * For the admin's demo list: if a demo user closed the page during their
+   * search and all of it is over now, counts it and saves its leads.
+   * Returns 'running' while a search is still going.
+   */
+  async settleDemoSearch(user: AuthUser): Promise<'running' | 'idle'> {
+    const pending = await readPendingSearch(this.redis, user.id)
+    if (!pending) return 'idle'
+    for (const jobId of pending.jobIds) {
+      const readyAt = cachedReadyAt(jobId)
+      const running = readyAt !== null ? Date.now() < readyAt : (await this.fetchState(jobId)) === 'running'
+      if (running) return 'running'
+    }
+    if (!(await this.settlePendingSearch(user))) return 'idle'
+    const searched = new Set(pending.jobIds.map(queryKeyFromJobId))
+    const profiles = await prisma.searchProfile.findMany({ where: { userId: user.id } })
+    const profile = profiles.find((p) => p.platforms.some((platform) => searched.has(this.queryKeyFor(p, platform))))
+    if (profile) await this.attachSavedPools(user, profile)
+    return 'idle'
+  }
+
+  /** Two polls finishing together could each add leads: keeps a demo's first ones. Returns how many were removed. */
+  private async trimDemoLeads(userId: string): Promise<number> {
+    const extra = await prisma.finderLead.findMany({
+      where: { userId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      skip: DEMO_MAX_LEADS,
+      select: { id: true },
+    })
+    if (!extra.length) return 0
+    const { count } = await prisma.finderLead.deleteMany({ where: { id: { in: extra.map((l) => l.id) } } })
+    return count
+  }
+
   /**
    * The profile's platforms whose search is over: the given one, plus the
    * others unless their part of the user's current search is still running.
@@ -379,11 +432,17 @@ export class LeadFinderService {
     const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
     const allDone = profile.platforms.every((p) => platforms.includes(p))
     // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
-    const max = user.role === 'SUPERADMIN' || unlimitedSearches() ? Infinity : maxNewLeads
+    const max = user.isDemo
+      ? DEMO_MAX_LEADS
+      : user.role === 'SUPERADMIN' || unlimitedSearches()
+        ? Infinity
+        : maxNewLeads
+    // A demo's limit is for its whole life, not per run.
+    const since = user.isDemo ? new Date(0) : currentRunStart()
 
-    const alreadyNew = await this.newThisRun(userId)
+    const alreadyNew = await this.newThisRun(userId, since)
     let added = await this.attachTeamPicks(userId, profile, Math.max(max - alreadyNew.length, 0))
-    const used = added ? await this.newThisRun(userId) : alreadyNew
+    const used = added ? await this.newThisRun(userId, since) : alreadyNew
 
     const exclusions = normalizeTerms(profile.exclusions)
     const notExcluded = (p: { title: string | null; body: string }) =>
@@ -451,9 +510,11 @@ export class LeadFinderService {
     // Possible spam that would otherwise be a lead goes to the hidden
     // "possible spam" view, outside the daily limit and the "N new" count.
     let spamAdded = 0
-    for (const { select, leadPosts } of searches) {
+    for (const { select, leadPosts } of user.isDemo ? [] : searches) {
       spamAdded += await this.attachPossibleSpam(userId, profile.id, leadPosts, select, notExcluded)
     }
+
+    if (user.isDemo) added = Math.max(added - (await this.trimDemoLeads(userId)), 0)
 
     // New leads start as UNKNOWN; place them against the business location
     // (no location set: UNKNOWN is already right).
@@ -464,13 +525,13 @@ export class LeadFinderService {
   }
 
   /**
-   * Platform of each lead the user got since the last automatic run started.
+   * Platform of each lead the user got since `since` (normally the last automatic run's start).
    * A manual search counts towards the run window it falls in; possible spam
    * and hidden leads don't use up the user's places.
    */
-  private async newThisRun(userId: string): Promise<LeadPlatform[]> {
+  private async newThisRun(userId: string, since: Date): Promise<LeadPlatform[]> {
     const leads = await prisma.finderLead.findMany({
-      where: { AND: [visibleLeads(userId), { createdAt: { gte: currentRunStart() }, rawPost: { spamReason: null } }] },
+      where: { AND: [visibleLeads(userId), { createdAt: { gte: since }, rawPost: { spamReason: null } }] },
       select: { rawPost: { select: { platform: true } } },
     })
     return leads.map((l) => l.rawPost.platform)
@@ -557,7 +618,8 @@ export class LeadFinderService {
    * completed, today's search is used (dated when it finished). Failed or
    * lost jobs don't count.
    */
-  private async settlePendingSearch(userId: string): Promise<boolean> {
+  private async settlePendingSearch(user: AuthUser): Promise<boolean> {
+    const userId = user.id
     const pending = await takePendingSearch(this.redis, userId)
     if (!pending) return false
     for (const jobId of pending.jobIds) {
@@ -567,13 +629,13 @@ export class LeadFinderService {
           await setPendingSearch(this.redis, userId, pending.jobIds)
           return false
         }
-        await recordDailySearch(this.redis, userId, new Date(readyAt))
+        await this.recordSearch(user, new Date(readyAt))
         return true
       }
       const job = await this.queue.getJob(jobId)
       const state = job ? await job.getState() : 'missing'
       if (state === 'completed') {
-        await recordDailySearch(this.redis, userId, new Date(job?.finishedOn ?? Date.now()))
+        await this.recordSearch(user, new Date(job?.finishedOn ?? Date.now()))
         return true
       }
       if (state === 'missing') {
@@ -581,7 +643,7 @@ export class LeadFinderService {
         // search started means it succeeded.
         const pool = await prisma.leadPool.findUnique({ where: { queryKey: queryKeyFromJobId(jobId) } })
         if (pool && pool.fetchedAt.getTime() >= new Date(pending.startedAt).getTime() - leadFinderConfig().freshMinutes * 60_000) {
-          await recordDailySearch(this.redis, userId, pool.fetchedAt)
+          await this.recordSearch(user, pool.fetchedAt)
           return true
         }
       }

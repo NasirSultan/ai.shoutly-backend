@@ -52,10 +52,10 @@ export class AdminDashboardService {
         WHERE "createdAt" >= NOW() - INTERVAL '30 days'
         GROUP BY 1 ORDER BY 1
       `,
-      this.prisma.subscription.count({ where: { isActive: true, isTrial: false } }),
+      this.prisma.subscription.count({ where: { isActive: true, isTrial: false, user: { isDemo: false } } }),
       this.prisma.subscription.count({ where: { isTrial: true } }),
       this.prisma.subscription.count({ where: { isActive: false } }),
-      this.prisma.subscription.groupBy({ by: ['plan'], where: { isActive: true }, _count: { _all: true } }),
+      this.prisma.subscription.groupBy({ by: ['plan'], where: { isActive: true, user: { isDemo: false } }, _count: { _all: true } }),
       this.prisma.aiUsageLog.aggregate({
         where: { createdAt: { gte: new Date(Date.now() - TREND_DAYS * 86400000) } },
         _sum: { estimatedCostUsd: true },

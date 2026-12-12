@@ -30,7 +30,8 @@ export interface DailySearchState {
   /** Why "Get leads" is available: first search, or the automatic search failed or was missed */
   searchReason: 'first' | 'auto-failed' | null
   lastAutoSearchAt: string | null
-  nextAutoSearchAt: string
+  /** null = no automatic searches (demo accounts) */
+  nextAutoSearchAt: string | null
 }
 
 /**
