@@ -9,5 +9,6 @@ import { RedisModule } from '../common/redis/redis.module'
   imports: [AiUsageLogModule, AuthModule, RedisModule],
   controllers: [WebsiteWatcherController],
   providers: [WebsiteWatcherService],
+  exports: [WebsiteWatcherService],
 })
 export class WebsiteWatcherModule {}

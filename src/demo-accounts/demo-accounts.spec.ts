@@ -1,5 +1,9 @@
 const db: any = {
   user: { create: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), findUnique: jest.fn(), count: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn(), findUniqueOrThrow: jest.fn() },
+  searchProfile: { findFirst: jest.fn() },
+  websiteSnapshot: { upsert: jest.fn() },
+  businessDescription: { upsert: jest.fn() },
+  $transaction: jest.fn(),
 }
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
 jest.mock('../lead-finder/lead-finder.service', () => ({ LeadFinderService: class {} }))
@@ -10,13 +14,15 @@ import * as bcrypt from 'bcrypt'
 import { AuthGuard } from '../common/guards/auth.guard'
 import { AuthService } from '../auth/auth.service'
 import { BrevoService } from '../brevo/brevo.service'
+import { WebsiteWatcherService } from '../website-watcher/website-watcher.service'
 import { DemoAccountsService } from './demo-accounts.service'
 
 const DAY = 86_400_000
 const admin = { id: 'admin', email: 'a@x.com' }
 const row = (over: any = {}) => ({
   id: 'd1', name: 'Demo account', email: 'demo-x@demo.shoutlyai.com', isDemo: true, createdAt: new Date(),
-  demoExpiresAt: new Date(Date.now() + DAY), demoSearchedAt: null, watcherKeywords: ['web design'], _count: { finderLeads: 0 }, ...over,
+  demoExpiresAt: new Date(Date.now() + DAY), demoSearchedAt: null, watcherKeywords: ['web design'],
+  watcherSource: null, watcherWebsite: null, websiteSnapshots: [], businessDescription: null, _count: { finderLeads: 0 }, ...over,
 })
 
 beforeEach(() => jest.resetAllMocks())
@@ -25,11 +31,12 @@ describe('DemoAccountsService', () => {
   const leadFinder = { settleDemoSearch: jest.fn() }
   const autopost = { disconnectAccount: jest.fn() }
   const searchProfiles = { syncAutoProfile: jest.fn() }
+  const watcher = new WebsiteWatcherService({ get: () => 'key' } as any, {} as any, {} as any, {} as any) as any
   let service: DemoAccountsService
   beforeEach(() => {
     leadFinder.settleDemoSearch.mockResolvedValue('idle')
     searchProfiles.syncAutoProfile.mockResolvedValue({})
-    service = new DemoAccountsService(leadFinder as any, searchProfiles as any, autopost as any, { log: jest.fn() } as any)
+    service = new DemoAccountsService(leadFinder as any, searchProfiles as any, autopost as any, { log: jest.fn() } as any, watcher)
   })
 
   it('makes the email and password, a 3-day Business plan, and saves only the password hash', async () => {
@@ -77,11 +84,12 @@ describe('DemoAccountsService', () => {
   })
 
   describe('keywords after creation', () => {
-    const found = (over: any = {}) => ({ role: 'USER', demoExpiresAt: new Date(Date.now() + DAY), searchProfiles: [], ...over })
+    const found = (over: any = {}) => ({ role: 'USER', demoExpiresAt: new Date(Date.now() + DAY), ...over })
 
     it('sets them, and updates them again', async () => {
       db.user.updateMany.mockResolvedValue({ count: 1 })
-      db.user.findFirst.mockResolvedValueOnce(found()).mockResolvedValueOnce(found({ searchProfiles: [{ id: 'p' }] }))
+      db.user.findFirst.mockResolvedValue(found())
+      db.searchProfile.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ user: { role: 'USER' } })
       db.user.findUniqueOrThrow.mockResolvedValue(row({ watcherKeywords: ['seo'] }))
       expect((await service.setKeywords('d1', [' SEO '], admin)).keywords).toEqual(['seo'])
       expect(searchProfiles.syncAutoProfile).not.toHaveBeenCalled()
@@ -103,6 +111,72 @@ describe('DemoAccountsService', () => {
       db.user.updateMany.mockResolvedValue({ count: 0 })
       await expect(service.setKeywords('d1', ['seo'], admin)).rejects.toThrow('already used')
       await expect(service.setKeywords('d1', ['  '], admin)).rejects.toThrow('at least 1')
+    })
+  })
+
+  describe('business analysis', () => {
+    const ai = { summary: 'A bakery.', targetAudiences: ['Couples'], keywords: ['wedding cakes'], changeSummary: null }
+    const text = 'We bake custom wedding cakes for couples in Pune.'
+    const snapshot = { url: 'https://old.com', summary: 'Old', audience: ['X'], keywords: ['web design'], lastCheckedAt: new Date() }
+
+    beforeEach(() => {
+      watcher.analyze = jest.fn().mockResolvedValue(ai)
+      watcher.extractContent = jest.fn().mockResolvedValue('page text')
+      db.user.findFirst.mockResolvedValue({ role: 'USER', demoExpiresAt: new Date(Date.now() + DAY) })
+      db.user.findUniqueOrThrow.mockResolvedValue(row({ watcherKeywords: null }))
+      db.user.updateMany.mockResolvedValue({ count: 1 })
+      db.$transaction.mockImplementation((fn: any) => fn(db))
+    })
+    const saved = () => db.user.updateMany.mock.calls[0][0].data
+
+    it('saves a website analysis in the client account and returns it', async () => {
+      db.user.findUniqueOrThrow.mockResolvedValueOnce(row({ watcherKeywords: null })).mockResolvedValueOnce(
+        row({ watcherSource: 'WEBSITE', watcherWebsite: snapshot.url, websiteSnapshots: [snapshot] }))
+      db.searchProfile.findFirst.mockResolvedValue({ user: { role: 'USER' } })
+      const res = await service.analyse('d1', { website: 'bakery.com/about' }, admin)
+      expect(saved()).toEqual({ watcherSource: 'WEBSITE', watcherWebsite: 'https://bakery.com', watcherKeywords: ['wedding cakes'] })
+      expect(db.websiteSnapshot.upsert.mock.calls[0][0].create).toMatchObject({ userId: 'd1', url: 'https://bakery.com', content: 'page text', summary: 'A bakery.' })
+      expect(res.analysis).toMatchObject({ source: 'WEBSITE', website: 'https://old.com', suggestedKeywords: ['web design'] })
+      expect(searchProfiles.syncAutoProfile).toHaveBeenCalledWith({ id: 'd1', role: 'USER', isDemo: true })
+    })
+
+    it('saves a description analysis', async () => {
+      await service.analyse('d1', { description: text }, admin)
+      expect(saved()).toMatchObject({ watcherSource: 'DESCRIPTION', watcherWebsite: null })
+      expect(db.businessDescription.upsert.mock.calls[0][0].create).toMatchObject({ userId: 'd1', description: text })
+      expect(watcher.extractContent).not.toHaveBeenCalled()
+    })
+
+    it('keeps chosen keywords, replaces untouched suggestions', async () => {
+      const old = { watcherSource: 'WEBSITE', watcherWebsite: snapshot.url, websiteSnapshots: [snapshot] }
+      db.user.findUniqueOrThrow.mockResolvedValue(row({ ...old, watcherKeywords: ['seo'] }))
+      await service.analyse('d1', { description: text }, admin)
+      expect(saved()).not.toHaveProperty('watcherKeywords')
+      db.user.updateMany.mockClear()
+      db.user.findUniqueOrThrow.mockResolvedValue(row({ ...old, watcherKeywords: ['web design'] }))
+      await service.analyse('d1', { description: text }, admin)
+      expect(saved().watcherKeywords).toEqual(['wedding cakes'])
+    })
+
+    it('refuses bad input, normal users and used searches before any paid call', async () => {
+      await expect(service.analyse('d1', {}, admin)).rejects.toThrow('not both')
+      await expect(service.analyse('d1', { website: 'a.com', description: text }, admin)).rejects.toThrow('not both')
+      await expect(service.analyse('d1', { website: 'nonsense' }, admin)).rejects.toThrow('valid website')
+      db.user.findUnique.mockResolvedValueOnce({ demoSearchedAt: new Date() })
+      await expect(service.analyse('d1', { website: 'a.com' }, admin)).rejects.toThrow('already used')
+      db.user.findFirst.mockResolvedValueOnce(null)
+      await expect(service.analyse('real', { website: 'a.com' }, admin)).rejects.toThrow('not found')
+      expect(watcher.extractContent).not.toHaveBeenCalled()
+      expect(watcher.analyze).not.toHaveBeenCalled()
+    })
+
+    it('saves nothing when the site cannot be read or a search starts meanwhile', async () => {
+      watcher.extractContent.mockRejectedValueOnce(new Error('blocked'))
+      await expect(service.analyse('d1', { website: 'a.com' }, admin)).rejects.toThrow('blocked')
+      leadFinder.settleDemoSearch.mockResolvedValueOnce('idle').mockResolvedValueOnce('running')
+      await expect(service.analyse('d1', { website: 'a.com' }, admin)).rejects.toThrow('running')
+      expect(db.user.updateMany).not.toHaveBeenCalled()
+      expect(db.websiteSnapshot.upsert).not.toHaveBeenCalled()
     })
   })
 
