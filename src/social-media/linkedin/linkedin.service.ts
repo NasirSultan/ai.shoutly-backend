@@ -1,9 +1,16 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import type { LinkedAccount } from '@prisma/client';
 import axios from 'axios';
+import { RedisService } from '../../common/redis/redis.service';
 import { prisma } from '../../lib/prisma';
+import { withRefreshLock } from '../oauth-refresh-lock';
 
 const LINKEDIN_VERSION = '202609';
 const SCOPES = 'openid profile email w_member_social';
+// Access tokens last 60 days. Renewing a few days early leaves room to retry
+// while the current token still works.
+const RENEW_BEFORE_MS = 3 * 24 * 60 * 60 * 1000;
+const RECONNECT_MESSAGE = 'LinkedIn expired, please reconnect.';
 
 type TokenResponse = {
   access_token: string;
@@ -23,6 +30,8 @@ type UserInfo = {
 export class LinkedInService {
   private readonly clientId = process.env.linkedin_client_id ?? '';
   private readonly clientSecret = process.env.linkedin_client_secret ?? '';
+
+  constructor(private readonly redisService: RedisService) {}
 
   redirectUri(): string {
     if (process.env.LINKEDIN_REDIRECT_URI) return process.env.LINKEDIN_REDIRECT_URI;
@@ -77,24 +86,21 @@ export class LinkedInService {
   }
 
   async status(userId: string) {
-    const account = await prisma.linkedAccount.findFirst({
-      where: { userId, platform: 'LINKEDIN' },
-      orderBy: { createdAt: 'desc' },
-    });
+    let account = await this.findAccount(userId);
     if (!account) return { connected: false, expired: false, name: null, picture: null };
 
-    const expired = !!account.tokenExpiry && account.tokenExpiry.getTime() <= Date.now();
     let name: string | null = null;
     let picture: string | null = null;
-    if (!expired) {
-      try {
-        const profile = await this.fetchUserInfo(account.accessToken);
-        name = profile.name ?? null;
-        picture = profile.picture ?? null;
-      } catch {
-        name = null;
-      }
+    try {
+      const profile = await this.fetchUserInfo(await this.freshToken(account));
+      name = profile.name ?? null;
+      picture = profile.picture ?? null;
+    } catch {
+      // A refused renewal clears the refresh token, so read the account again.
+      account = (await this.findAccount(userId)) ?? account;
     }
+    // While a refresh token remains, the next use can still renew the login.
+    const expired = this.expiresWithin(account.tokenExpiry, 0) && !account.refreshToken;
 
     return { connected: true, expired, name, picture };
   }
@@ -116,7 +122,17 @@ export class LinkedInService {
     return { success: true };
   }
 
-  async publish(input: {
+  async publishForUser(
+    userId: string,
+    input: { commentary: string; mediaUrl?: string; video?: boolean },
+  ): Promise<string> {
+    const account = await this.findAccount(userId);
+    if (!account) throw new BadRequestException('Connect LinkedIn before posting to LinkedIn.');
+    const accessToken = await this.freshToken(account);
+    return this.publish({ ...input, accessToken, personId: account.platformUserId });
+  }
+
+  private async publish(input: {
     accessToken: string;
     personId: string;
     commentary: string;
@@ -165,6 +181,77 @@ export class LinkedInService {
 
     const id = response.headers['x-restli-id'];
     return typeof id === 'string' ? id : '';
+  }
+
+  private findAccount(userId: string) {
+    return prisma.linkedAccount.findFirst({
+      where: { userId, platform: 'LINKEDIN' },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  private expiresWithin(expiry: Date | null, ms: number): boolean {
+    return !!expiry && expiry.getTime() <= Date.now() + ms;
+  }
+
+  // Returns a working access token, renewing it when it has expired or is
+  // about to. A failed early renewal is not an error: the current token is
+  // used until it really expires.
+  private async freshToken(account: LinkedAccount): Promise<string> {
+    if (!this.expiresWithin(account.tokenExpiry, RENEW_BEFORE_MS)) return account.accessToken;
+    try {
+      return await withRefreshLock(this.redisService, 'linkedin', account.userId, async () => {
+        const latest = await this.findAccount(account.userId);
+        if (!latest) throw new BadRequestException(RECONNECT_MESSAGE);
+        if (!this.expiresWithin(latest.tokenExpiry, RENEW_BEFORE_MS)) return latest.accessToken;
+        return this.renew(latest);
+      });
+    } catch (error) {
+      if (!this.expiresWithin(account.tokenExpiry, 0)) return account.accessToken;
+      throw error;
+    }
+  }
+
+  private async renew(account: LinkedAccount): Promise<string> {
+    if (!account.refreshToken) throw new BadRequestException(RECONNECT_MESSAGE);
+    this.assertCredentials();
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: account.refreshToken,
+      client_id: this.clientId,
+      client_secret: this.clientSecret,
+    });
+    const response = await axios.post('https://www.linkedin.com/oauth/v2/accessToken', body.toString(), {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 15000, // shorter than the 20s refresh lock
+      validateStatus: () => true,
+    });
+
+    // Matching on the refresh token we used means a reconnect that happened
+    // meanwhile is never overwritten.
+    const where = { id: account.id, refreshToken: account.refreshToken };
+
+    if (response.status !== 200 || !response.data?.access_token) {
+      const reason = this.linkedinMessage(response.data, 'no reason given');
+      console.error(`[LinkedIn] Login renewal failed for user ${account.userId}: ${response.status} ${reason}`);
+      if (response.data?.error === 'invalid_grant') {
+        // Expired or revoked for good: only the user can fix it.
+        await prisma.linkedAccount.updateMany({ where, data: { refreshToken: null } });
+        throw new BadRequestException(RECONNECT_MESSAGE);
+      }
+      throw new BadRequestException('LinkedIn login could not be renewed. Try again, or reconnect LinkedIn.');
+    }
+
+    const token = response.data as TokenResponse;
+    await prisma.linkedAccount.updateMany({
+      where,
+      data: {
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token || account.refreshToken,
+        tokenExpiry: token.expires_in ? new Date(Date.now() + token.expires_in * 1000) : null,
+      },
+    });
+    return token.access_token;
   }
 
   private async markConnected(userId: string) {
