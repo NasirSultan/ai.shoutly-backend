@@ -1,5 +1,5 @@
 import { buildDedupeKey, buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
-import { buildPostsBlock, parseClassifierReply } from './lead-classifier.service'
+import { buildPostsBlock, parseClassifierReply, parseRelevanceReply } from './lead-classifier.service'
 import { buildRedditSearchQuery, normalizeRedditItem, toSearchTerm } from './sources/reddit.source'
 import { FACEBOOK_ACTORS } from './sources/facebook.source'
 import { matchesExclusion } from './lead-finder.service'
@@ -157,5 +157,13 @@ describe('exclusions', () => {
     expect(matchesExclusion('Build a free music app', ['free'])).toBe(true)
     expect(matchesExclusion('No internships please', ['internship'])).toBe(false)
     expect(matchesExclusion('I am looking for work as a dev', ['looking for work'])).toBe(true)
+  })
+})
+
+describe('relevance-only reply', () => {
+  it('reads scores per post and leaves out unusable ones', () => {
+    const reply = '{"results":[{"id":"p1","relevance":80.4},{"id":"p2","relevance":null},{"id":"p3","relevance":250},{"id":"p9","relevance":50},{"id":4,"relevance":"0"}]}'
+    expect([...parseRelevanceReply(reply, 4)]).toEqual([[0, 80], [3, 0]])
+    expect(parseRelevanceReply('sorry', 4).size).toBe(0)
   })
 })

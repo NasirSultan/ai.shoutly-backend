@@ -47,12 +47,12 @@ export function uniqueByPerson<T extends Poster>(posts: T[]): T[] {
 }
 
 /**
- * Picks the new leads of a run. Each platform gets an equal share of `max`
+ * Picks the new leads of a search. Each platform gets an equal share of `max`
  * (10 = 5 + 5). When every platform is done (`allDone`), places left empty go
  * to the best remaining posts of any platform.
  *
  * `found` is best first per platform; `used` has the platform of each lead
- * the user already got this run. The same input always gives the same pick,
+ * the user already got today. The same input always gives the same pick,
  * so two polls finishing together can't add more than `max`.
  */
 export function shareLeads<T extends RankedPost>(

@@ -18,6 +18,15 @@ export function currentRunStart(now = Date.now()): Date {
   return new Date(Math.max(...runTimes(now).filter((t) => t <= now)))
 }
 
+/**
+ * Start of the current lead day: the latest 9 AM IST at or before `now`. The
+ * 9 AM and 9 PM runs after it share one day's limit of new leads.
+ */
+export function currentDayStart(now = Date.now()): Date {
+  const firstRunMs = RUN_HOURS_IST[0] * HOUR_MS - IST_OFFSET_MS
+  return new Date(Math.floor((now - firstRunMs) / (24 * HOUR_MS)) * 24 * HOUR_MS + firstRunMs)
+}
+
 /** The next 9 AM / 9 PM IST after `now`. */
 export function nextRunAt(now = Date.now()): Date {
   return new Date(Math.min(...runTimes(now).filter((t) => t > now)))

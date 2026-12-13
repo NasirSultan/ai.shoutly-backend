@@ -1,4 +1,4 @@
-import { currentRunStart, nextRunAt } from './auto-search-schedule'
+import { currentDayStart, currentRunStart, nextRunAt } from './auto-search-schedule'
 import { searchState } from './daily-search'
 
 const at = (iso: string) => new Date(iso).getTime()
@@ -10,11 +10,20 @@ describe('automatic search times', () => {
     expect(nextRunAt(at('2026-12-08T20:00:00Z')).toISOString()).toBe('2026-12-09T03:30:00.000Z')
   })
 
-  it('counts the 10-lead limit from the start of the current run', () => {
+  it('knows the current run', () => {
     expect(currentRunStart(at('2026-12-08T10:00:00Z')).toISOString()).toBe('2026-12-08T03:30:00.000Z')
     expect(currentRunStart(at('2026-12-08T16:00:00Z')).toISOString()).toBe('2026-12-08T15:30:00.000Z')
     // 2 AM UTC is 7:30 AM IST: still last night's 9 PM run
     expect(currentRunStart(at('2026-12-08T02:00:00Z')).toISOString()).toBe('2026-12-07T15:30:00.000Z')
+  })
+
+  it('counts the 10-lead limit from 9 AM IST, so both runs share it', () => {
+    const day = '2026-12-08T03:30:00.000Z'
+    expect(currentDayStart(at('2026-12-08T03:30:00Z')).toISOString()).toBe(day) // 9 AM run
+    expect(currentDayStart(at('2026-12-08T15:30:00Z')).toISOString()).toBe(day) // 9 PM run
+    expect(currentDayStart(at('2026-12-08T19:00:00Z')).toISOString()).toBe(day) // after midnight IST
+    expect(currentDayStart(at('2026-12-09T03:29:59Z')).toISOString()).toBe(day)
+    expect(currentDayStart(at('2026-12-09T03:30:00Z')).toISOString()).toBe('2026-12-09T03:30:00.000Z')
   })
 })
 

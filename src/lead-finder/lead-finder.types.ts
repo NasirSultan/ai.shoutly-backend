@@ -72,7 +72,7 @@ export const leadFinderConfig = () => ({
   /** A search answered from saved posts takes this long (random between the two), like a real one */
   cachedWaitMinSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MIN_SECONDS ?? 20),
   cachedWaitMaxSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MAX_SECONDS ?? 30),
-  /** Most new leads a user gets per automatic run (9 AM / 9 PM IST), manual searches included (admins: no limit) */
+  /** Most new leads a user gets a day (9 AM to 9 AM IST), all searches together (admins: no limit) */
   maxNewLeads: Number(process.env.LEAD_FINDER_MAX_NEW_LEADS ?? 10),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
@@ -80,6 +80,8 @@ export const leadFinderConfig = () => ({
   minLeads: Number(process.env.LEAD_FINDER_MIN_LEADS ?? 5),
   /** Weakest relevance a top-up lead may have, so unrelated posts never fill in */
   fillMinRelevance: Number(process.env.LEAD_FINDER_FILL_MIN_RELEVANCE ?? 20),
+  /** Most saved buyers from other searches checked against one search at a time (newest first) */
+  savedLeadsChecked: 75,
   redditLimit: Number(process.env.LEAD_FINDER_REDDIT_LIMIT ?? 100),
   /** Posts from the extra local-subreddit run (location-aware search) */
   redditLocalLimit: Number(process.env.LEAD_FINDER_REDDIT_LOCAL_LIMIT ?? 50),
