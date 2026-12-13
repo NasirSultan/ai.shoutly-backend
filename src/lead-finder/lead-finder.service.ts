@@ -3,8 +3,9 @@ import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfil
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { readPendingSearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
+import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFetchQueue } from './lead-fetch.queue'
-import { currentRunStart } from './auto-search-schedule'
+import { currentDayStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
@@ -39,6 +40,7 @@ export class LeadFinderService {
     private readonly queue: LeadFetchQueue,
     private readonly limits: LeadFinderLimitsService,
     private readonly redis: RedisService,
+    private readonly classifier: LeadClassifierService,
   ) {}
 
   /**
@@ -415,9 +417,10 @@ export class LeadFinderService {
    * person, minus the profile's exclusion words. Existing leads are never
    * reset (status stays Replied/Dismissed).
    *
-   * Up to `maxNewLeads` per automatic run (9 AM / 9 PM IST), shared equally
+   * Up to `maxNewLeads` a day (9 AM to 9 AM IST, both runs), shared equally
    * between the platforms so one can't use up the other's places. Places a
    * platform can't fill go to the other, once `platforms` has all of them.
+   * Places still free then go to matching buyers other searches found.
    *
    * `report.stats.heldBack`: buyers of `report.platform` not added because the
    * limit was reached (they come in a later run).
@@ -437,12 +440,12 @@ export class LeadFinderService {
       : user.role === 'SUPERADMIN' || unlimitedSearches()
         ? Infinity
         : maxNewLeads
-    // A demo's limit is for its whole life, not per run.
-    const since = user.isDemo ? new Date(0) : currentRunStart()
+    // A demo's limit is for its whole life, not per day.
+    const since = user.isDemo ? new Date(0) : currentDayStart()
 
-    const alreadyNew = await this.newThisRun(userId, since)
+    const alreadyNew = await this.newSince(userId, since)
     let added = await this.attachTeamPicks(userId, profile, Math.max(max - alreadyNew.length, 0))
-    const used = added ? await this.newThisRun(userId, since) : alreadyNew
+    const used = added ? await this.newSince(userId, since) : alreadyNew
 
     const exclusions = normalizeTerms(profile.exclusions)
     const notExcluded = (p: { title: string | null; body: string }) =>
@@ -481,6 +484,18 @@ export class LeadFinderService {
       report.stats.heldBack = (own?.posts ?? []).filter((p) => !chosen.has(p.id)).length
     }
     added += await this.createLeads(userId, profile.id, [...known, ...best])
+
+    const savedRoom = max - alreadyNew.length - added
+    if (allDone && savedRoom > 0) {
+      const ownedNow = await this.ownedLeads(userId)
+      const matches: SelectedPost[] = []
+      for (const { platform, queryKey, select, leadPosts } of searches) {
+        if (!(await this.linkSavedBuyers(profile, platform, queryKey, ownedNow, notExcluded))) continue
+        const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
+        matches.push(...posts.filter(notExcluded))
+      }
+      added += await this.createLeads(userId, profile.id, newPeople(matches, ownedNow).slice(0, savedRoom))
+    }
 
     // Fewer than `minLeads` open leads: top up with the best buyers that
     // missed the score thresholds (shown as "lower match" in the list).
@@ -525,11 +540,57 @@ export class LeadFinderService {
   }
 
   /**
-   * Platform of each lead the user got since `since` (normally the last automatic run's start).
-   * A manual search counts towards the run window it falls in; possible spam
+   * Buyers already saved by other searches (other users, older keywords) that
+   * this search didn't find: the AI scores how well each fits this profile, and
+   * the score is kept on this search's pool, so a post is scored once per search.
+   * Recent posts only. Returns how many posts were scored; no Apify call.
+   */
+  private async linkSavedBuyers(
+    profile: SearchProfile,
+    platform: LeadPlatform,
+    queryKey: string,
+    owned: OwnedLeads,
+    notExcluded: (p: { title: string | null; body: string }) => boolean,
+  ): Promise<number> {
+    const topic = profile.topicKeywords.length ? profile.topicKeywords : profile.keywords
+    // No pool yet (its first search failed): nothing to keep the scores on.
+    if (!topic.length || !(await prisma.leadPool.findUnique({ where: { queryKey }, select: { queryKey: true } }))) return 0
+
+    const { minScore, staleDays, savedLeadsChecked } = leadFinderConfig()
+    const posts = await prisma.socialRawPost.findMany({
+      where: {
+        platform,
+        classification: 'GENUINE_LEAD',
+        directRequest: true,
+        intentScore: { gte: minScore },
+        spamReason: null,
+        postedAt: { gte: new Date(Date.now() - staleDays * 24 * 60 * 60_000) },
+        poolLinks: { none: { queryKey } },
+      },
+      select: { ...rankedPostSelect(queryKey), source: true },
+      orderBy: { postedAt: 'desc' },
+      take: savedLeadsChecked,
+    })
+    const candidates = posts.filter(
+      (p) => notExcluded(p) && !owned.keys.has(p.dedupeKey) && !owned.people.has(personKey(p) ?? ''),
+    )
+    if (!candidates.length) return 0
+
+    const scores = await this.classifier.scoreRelevance(candidates, topic)
+    if (!scores.size) return 0
+    await prisma.leadPoolPost.createMany({
+      data: [...scores].map(([rawPostId, relevance]) => ({ queryKey, rawPostId, relevance })),
+      skipDuplicates: true,
+    })
+    return scores.size
+  }
+
+  /**
+   * Platform of each lead the user got since `since` (normally 9 AM IST).
+   * Manual and automatic searches both count; possible spam
    * and hidden leads don't use up the user's places.
    */
-  private async newThisRun(userId: string, since: Date): Promise<LeadPlatform[]> {
+  private async newSince(userId: string, since: Date): Promise<LeadPlatform[]> {
     const leads = await prisma.finderLead.findMany({
       where: { AND: [visibleLeads(userId), { createdAt: { gte: since }, rawPost: { spamReason: null } }] },
       select: { rawPost: { select: { platform: true } } },

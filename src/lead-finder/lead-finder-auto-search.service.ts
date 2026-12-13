@@ -47,7 +47,7 @@ export interface AutoRunSummary {
 /**
  * At 9 AM and 9 PM IST, finds leads for every user with Lead Finder access:
  * rebuilds their profile from their latest Website Analysis keywords and
- * location, searches Reddit/Facebook, and adds up to 10 new buyers.
+ * location, searches Reddit/Facebook, and adds new buyers, up to 10 a day.
  * Each user's result is recorded: if it failed, "Get leads" turns on for them
  * (see daily-search.ts).
  * Off when LEAD_FINDER_AUTO_SEARCH=false, and with the other crons when

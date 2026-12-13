@@ -1,5 +1,6 @@
 const pool = { findUnique: jest.fn() }
 jest.mock('../lib/prisma', () => ({ prisma: { leadPool: { findUnique: (...a: any[]) => pool.findUnique(...a) } } }))
+jest.mock('./lead-classifier.service', () => ({ LeadClassifierService: class {} }))
 jest.mock('./lead-finder-access', () => ({ assertLeadFinderAccess: jest.fn() }))
 
 import { LeadFinderService } from './lead-finder.service'
@@ -19,7 +20,7 @@ function setup() {
   }
   const queue: any = { add: jest.fn(), getJob: jest.fn().mockResolvedValue(undefined) }
   const limits: any = { takeUserFetch: jest.fn(), acquireFetchLock: jest.fn().mockResolvedValue('t'), setLockedJob: jest.fn() }
-  const service: any = new LeadFinderService(queue, limits, redis)
+  const service: any = new LeadFinderService(queue, limits, redis, {} as any)
   service.getOwnedProfile = async () => profile
   service.attachPools = jest.fn().mockResolvedValue(3)
   return { service, queue, store }

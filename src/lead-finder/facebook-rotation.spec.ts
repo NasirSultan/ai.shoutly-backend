@@ -33,8 +33,8 @@ describe('buyer phrase per keyword', () => {
       buyerPhrasesFor(['Web Developer', 'local seo', 'meta ads', 'looking for pmp training'], ['i need help with my website', 'x', 42]),
     ).toEqual([
       'i need help with my website',
-      'can anyone recommend local seo',
-      'can anyone recommend meta ads',
+      'looking for local seo',
+      'looking for meta ads',
       'looking for pmp training',
     ])
   })

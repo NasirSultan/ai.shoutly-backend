@@ -464,8 +464,8 @@ List subreddits from most active to least, and only ones whose main purpose is t
 
   /** AI buyer phrases, subreddits and exclusions, cached until the inputs change. */
   private async cachedSuggestions(userId: string, summary: string | null, keywords: string[]) {
-    // v3: Facebook phrases in buyers' own words ("can anyone recommend", "i need").
-    const cacheKey = `lead-finder:suggestions:v3:${userId}:${createHash('sha1')
+    // v4: Facebook phrases: "can anyone recommend" for local services, "looking for" for the rest.
+    const cacheKey = `lead-finder:suggestions:v4:${userId}:${createHash('sha1')
       .update(JSON.stringify([summary, keywords]))
       .digest('hex')}`
     const cached = await this.readCache(cacheKey)
@@ -572,11 +572,14 @@ Return ONLY a JSON object:
   "name": "short profile name, e.g. \\"Web development leads\\"",
   "keywords": ["4-6 short search phrases a BUYER would write, e.g. \\"hiring web developer\\", \\"need a website built\\", \\"looking for seo agency\\""],
   "subreddits": ["4-6 real, active subreddit names (no r/ prefix) where people post requests to hire this kind of work, e.g. forhire, smallbusiness"],
-  "facebookPhrases": {${serviceKeywords.map((k, i) => `${JSON.stringify(k)}: "${i % 2 ? 'i need ...' : 'can anyone recommend ...'}"`).join(', ')}},
+  "facebookPhrases": {${serviceKeywords.map((k) => `${JSON.stringify(k)}: "<facebook phrase>"`).join(', ')}},
   "exclusions": ["3-6 specific phrases that only appear in posts to skip (people selling their own services or looking for a job), e.g. \\"[for hire]\\", \\"looking for work\\", \\"open to work\\". Never common single words like \\"free\\" or \\"cheap\\", which also appear in real buyers' posts"]
 }
 Rules: phrases in plain lowercase English, each 2-4 words: Reddit only finds posts containing every word, so long sentences find nothing. Never include the business's own name.
-facebookPhrases: keep every key exactly as given and complete its phrase, keeping the given first words. Each is what a BUYER of that exact keyword types in a Facebook post, in words sellers don't use in their ads: name the person or thing in everyday words, 4-8 words in total (e.g. "can anyone recommend a web designer", "can anyone recommend a pmp course", "i need someone to run my facebook ads", "i need help with seo for my website"). Never use "services", "agency", "looking for" or "hiring" in them.`
+facebookPhrases: keep every key exactly as given and write its phrase: what a BUYER of that exact keyword types in a Facebook post, 3-7 words in total, naming the one person or thing they want in everyday words. The first words depend on the keyword:
+- Local, home or personal services, done in person at the customer's home or nearby (cleaning, flooring, plumbing, gardening, beauty, photography, personal training, repairs): "can anyone recommend a ...", naming who does the work (e.g. "can anyone recommend a cleaner", "can anyone recommend a flooring installer").
+- Everything else (online, business or professional services, software, courses, products, funding): "looking for ...". For a service, name who does the work (e.g. "looking for a web developer", "looking for an seo expert", "looking for a digital marketer"); otherwise name the thing (e.g. "looking for a pmp course", "looking for seed funding").
+Never use "services", "agency", "company", "clients" or "hiring" in them: those find sellers.`
 
     let raw: string
     try {
@@ -645,9 +648,12 @@ facebookPhrases: keep every key exactly as given and complete its phrase, keepin
 
 /**
  * One Facebook phrase per keyword, same order. A missing or unusable AI phrase
- * falls back to "can anyone recommend <keyword>" (or the keyword itself when it
+ * falls back to "looking for <keyword>" (or the keyword itself when it
  * already reads like a request), so every keyword is still searched as a buyer.
- * On Facebook, "need <service>" mostly finds sellers' ads.
+ * Compared on Facebook for 8 marketing, web and AI keywords (13 Dec 2026, about
+ * 80 posts each): "looking for <person>" found 6 buyers; "can anyone recommend"
+ * and "i need someone to" found 2. Local services (cleaner, flooring) keep "can
+ * anyone recommend": that is how most of their buyers write.
  */
 export function buyerPhrasesFor(keywords: string[], aiPhrases: unknown[] = []): string[] {
   return keywords.map((keyword, i) => {
@@ -659,5 +665,5 @@ export function buyerPhrasesFor(keywords: string[], aiPhrases: unknown[] = []): 
 
 function fallbackPhrase(keyword: string): string {
   const text = keyword.trim().toLowerCase()
-  return /^(looking for|need|i need|hire|hiring|build|recommend|want)\b/.test(text) ? text : `can anyone recommend ${text}`
+  return /^(looking for|need|i need|hire|hiring|build|recommend|want)\b/.test(text) ? text : `looking for ${text}`
 }
