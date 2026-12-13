@@ -656,9 +656,7 @@ export class AutopostService {
 
     try {
       if (linkedInAccount) {
-        await step('LINKEDIN', () => this.linkedInService.publish({
-          accessToken: linkedInAccount.accessToken,
-          personId: linkedInAccount.platformUserId,
+        await step('LINKEDIN', () => this.linkedInService.publishForUser(userId, {
           commentary: dto.content,
           mediaUrl: dto.mediaUrls?.[0],
           video: !!dto.mediaUrls?.[0] && dto.mediaUrls[0].split('?')[0].toLowerCase().endsWith('.mp4'),

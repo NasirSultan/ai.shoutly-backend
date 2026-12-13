@@ -351,9 +351,7 @@ export class PostWorker implements OnModuleInit {
 
     if (linkedInAccount) {
       await attempt([{ platform: 'LINKEDIN', accountName: 'LinkedIn' }], () =>
-        this.linkedInService.publish({
-          accessToken: linkedInAccount.accessToken,
-          personId: linkedInAccount.platformUserId,
+        this.linkedInService.publishForUser(user.id, {
           commentary: container.content,
           mediaUrl,
           video: !!mediaUrl && (mediaUrl.split('?')[0].toLowerCase().endsWith('.mp4') || !!post.reel),

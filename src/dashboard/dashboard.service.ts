@@ -396,7 +396,12 @@ export class DashboardService {
         WHERE fa."userId" = ${userId}
       ),
       'linkedIn', (
-        SELECT json_build_object('id', id, 'tokenExpiry', ${iso('"tokenExpiry"')}, 'lastSync', ${iso('"updatedAt"')})
+        SELECT json_build_object(
+          'id', id,
+          'tokenExpiry', ${iso('"tokenExpiry"')},
+          'hasRefreshToken', coalesce("refreshToken", '') <> '',
+          'lastSync', ${iso('"updatedAt"')}
+        )
         FROM "LinkedAccount" WHERE "userId" = ${userId} AND platform = 'LINKEDIN'
         ORDER BY "createdAt" DESC LIMIT 1
       ),
@@ -485,8 +490,9 @@ export class DashboardService {
       }
     }
 
+    // LinkedIn, X and YouTube refresh their tokens on their own while a refresh token exists.
     if (c.linkedIn) {
-      const expired = isExpired(c.linkedIn.tokenExpiry)
+      const expired = isExpired(c.linkedIn.tokenExpiry) && !c.linkedIn.hasRefreshToken
       direct.LINKEDIN = {
         ...empty('LINKEDIN'),
         connected: true,
@@ -497,7 +503,6 @@ export class DashboardService {
       }
     }
 
-    // X and YouTube refresh their tokens on their own while a refresh token exists.
     if (c.x) {
       const expired = isExpired(c.x.tokenExpiry) && !c.x.hasRefreshToken
       direct.X = {
