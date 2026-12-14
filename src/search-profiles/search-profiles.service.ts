@@ -15,6 +15,7 @@ import { CreateSearchProfileDto, UpdateSearchProfileDto } from './dto/search-pro
 import { SetLocationDto } from './dto/set-location.dto'
 import { PlaceNames, normalizePlace, recomputeLocationMatches } from '../lead-finder/location'
 import { RedditSource, SubredditInfo } from '../lead-finder/sources/reddit.source'
+import { withCertificationSubreddits } from './certification-subreddits'
 
 const CHAT_MODEL = 'deepseek-chat'
 const MAX_PROFILES_PER_USER = 10
@@ -463,7 +464,13 @@ List subreddits from most active to least, and only ones whose main purpose is t
   }
 
   /** AI buyer phrases, subreddits and exclusions, cached until the inputs change. */
-  private async cachedSuggestions(userId: string, summary: string | null, keywords: string[]) {
+  private async cachedSuggestions(userId: string, summary: string | null, keywords: string[]): Promise<SearchSuggestions> {
+    const ai = await this.aiSuggestions(userId, summary, keywords)
+    // After the cache, so a change to the rule needs no new AI lists.
+    return { ...ai, subreddits: withCertificationSubreddits(ai.subreddits, keywords) }
+  }
+
+  private async aiSuggestions(userId: string, summary: string | null, keywords: string[]) {
     // v4: Facebook phrases: "can anyone recommend" for local services, "looking for" for the rest.
     const cacheKey = `lead-finder:suggestions:v4:${userId}:${createHash('sha1')
       .update(JSON.stringify([summary, keywords]))
