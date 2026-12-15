@@ -9,6 +9,7 @@ import { MonitoringService } from '../monitoring/monitoring.service'
 import { readKeywords, toOrigin, USER_KEYWORD_MAX } from '../website-watcher/website-watcher.util'
 import { LeadFinderUser, assertLeadFinderAccess } from '../lead-finder/lead-finder-access'
 import { normalizeTerms } from '../lead-finder/query-key'
+import { enabledPlatforms } from '../lead-finder/lead-finder.types'
 import { DailySearchState } from '../lead-finder/daily-search'
 import { readSearchState } from '../lead-finder/search-state'
 import { CreateSearchProfileDto, UpdateSearchProfileDto } from './dto/search-profile.dto'
@@ -122,7 +123,7 @@ interface SearchSuggestions {
   suggestedName: string
   /** Phrases a buyer would write */
   keywords: string[]
-  /** One buyer phrase per service keyword, same order (searched on Facebook) */
+  /** One buyer phrase per service keyword, same order (searched on Facebook, LinkedIn and X) */
   facebookPhrases: string[]
   subreddits: string[]
   exclusions: string[]
@@ -270,7 +271,7 @@ export class SearchProfilesService {
       keywords: cleanList([...buyerPhrases, ...topicKeywords], AUTO_SEARCH_KEYWORDS),
       subreddits: ai?.subreddits ?? [],
       exclusions: ai?.exclusions.length ? ai.exclusions : DEFAULT_EXCLUSIONS,
-      platforms: ['REDDIT', 'FACEBOOK'] as SearchProfile['platforms'],
+      platforms: enabledPlatforms(),
       topicKeywords,
       facebookPhrases: buyerPhrasesFor(topicKeywords, ai?.facebookPhrases),
     }
@@ -569,7 +570,7 @@ List subreddits from most active to least, and only ones whose main purpose is t
     summary: string | null,
     serviceKeywords: string[],
   ): Promise<SearchSuggestions> {
-    const prompt = `You help a business find people on Reddit and Facebook who want to hire or buy what it offers.
+    const prompt = `You help a business find people on Reddit, Facebook, LinkedIn and X who want to hire or buy what it offers.
 
 Business summary: ${summary ?? '(none)'}
 What it offers (service keywords): ${serviceKeywords.join('; ')}
@@ -654,7 +655,7 @@ Never use "services", "agency", "company", "clients" or "hiring" in them: those 
 }
 
 /**
- * One Facebook phrase per keyword, same order. A missing or unusable AI phrase
+ * One buyer phrase per keyword, same order (Facebook, LinkedIn and X). A missing or unusable AI phrase
  * falls back to "looking for <keyword>" (or the keyword itself when it
  * already reads like a request), so every keyword is still searched as a buyer.
  * Compared on Facebook for 8 marketing, web and AI keywords (13 Dec 2026, about

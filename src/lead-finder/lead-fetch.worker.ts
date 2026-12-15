@@ -10,7 +10,9 @@ import { FetchedPost, LeadFetchJobData, LeadFetchJobResult, PostAnalysis, leadFi
 import { buildDedupeKey } from './query-key'
 import { refreshSpamGroups } from './spam-groups'
 import { FacebookSource } from './sources/facebook.source'
+import { LinkedinSource } from './sources/linkedin.source'
 import { RedditSource } from './sources/reddit.source'
+import { XSource } from './sources/x.source'
 
 // The database is far away, so Prisma's default 5s limit is too short.
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 }
@@ -32,6 +34,8 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     private readonly redisService: RedisService,
     private readonly reddit: RedditSource,
     private readonly facebook: FacebookSource,
+    private readonly linkedin: LinkedinSource,
+    private readonly x: XSource,
     private readonly classifier: LeadClassifierService,
     private readonly limits: LeadFinderLimitsService,
   ) {}
@@ -39,7 +43,8 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
   onModuleInit() {
     this.worker = new Worker(LEAD_FETCH_QUEUE, (job) => this.process(job), {
       connection: this.redisService.createIORedisClient(),
-      concurrency: 2,
+      // One user's four platforms at the same time (Apify's free plan allows 5 runs at once).
+      concurrency: 4,
     })
     this.worker.on('failed', (job, err) =>
       this.logger.error(`Fetch ${job?.id} failed (attempt ${job?.attemptsMade}): ${err.message}`),
@@ -52,7 +57,7 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
 
   async process(job: Job<LeadFetchJobData, LeadFetchJobResult>): Promise<LeadFetchJobResult> {
     const { queryKey, platform, keywords, subreddits, topicKeywords, lockToken } = job.data
-    const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [] }
+    const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [], place: job.data.localPlace ?? null }
     try {
       const fetched = dedupeById(await this.search(platform, keywords, subreddits, local))
       const topic = topicKeywords?.length ? topicKeywords : keywords
@@ -66,7 +71,7 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     platform: LeadFetchJobData['platform'],
     keywords: string[],
     subreddits: string[],
-    local: { subreddits: string[]; facebookQueries: string[] },
+    local: { subreddits: string[]; facebookQueries: string[]; place: string | null },
   ) {
     const cfg = leadFinderConfig()
     const mock = process.env.APIFY_MOCK === 'true'
@@ -79,9 +84,17 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
       if (!mock) await this.limits.takeApifyCall('REDDIT', 'reddit-search-local')
       return [...(await this.reddit.search(keywords, local.subreddits, cfg.redditLocalLimit)), ...posts]
     }
+    if (platform === 'X') {
+      if (!mock) await this.limits.takeApifyCall('X', 'x-search')
+      return this.x.search(keywords, local.place, cfg.xLimit)
+    }
     // Location-aware: phrases with the place name go first, so the limited
-    // Facebook runs are spent on local posts.
+    // Facebook runs (and LinkedIn posts) are spent on local posts.
     const queries = [...new Set([...local.facebookQueries, ...keywords])]
+    if (platform === 'LINKEDIN') {
+      if (!mock) await this.limits.takeApifyCall('LINKEDIN', 'linkedin-search')
+      return this.linkedin.search(queries.slice(0, cfg.linkedinQueries), cfg.linkedinLimit)
+    }
     if (!mock) {
       const runs = Math.min(queries.length, cfg.facebookQueries)
       for (let i = 0; i < runs; i++) await this.limits.takeApifyCall('FACEBOOK', 'facebook-search')

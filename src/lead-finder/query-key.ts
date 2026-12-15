@@ -21,7 +21,7 @@ export function buildQueryKey(
   keywords: string[],
   subreddits: string[],
   topicKeywords: string[] = [],
-  local?: { subreddits: string[]; facebookQueries: string[] },
+  local?: { subreddits: string[]; facebookQueries: string[]; place?: string | null },
 ): string {
   const scope: Record<string, unknown> = {
     platform,
@@ -34,7 +34,9 @@ export function buildQueryKey(
   // A location-aware search fetches different posts, so it is its own cache
   // entry; users in the same place still share it. Left out when there is no
   // local search, so older keys stay the same.
-  const localTerms = platform === 'REDDIT' ? normalizeTerms(local?.subreddits) : normalizeTerms(local?.facebookQueries)
+  const localTerms = normalizeTerms(
+    platform === 'REDDIT' ? local?.subreddits : platform === 'X' ? [local?.place ?? ''] : local?.facebookQueries,
+  )
   if (localTerms.length) scope.local = localTerms
   const hash = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0, 32)
   return `${platform.toLowerCase()}_${hash}`
@@ -43,12 +45,12 @@ export function buildQueryKey(
 const TWELVE_HOURS_MS = 12 * 3_600_000
 
 /**
- * The phrases Facebook searches now. Facebook costs one Apify run per phrase,
- * so each run searches `perRun` of them and the next run (9 AM / 9 PM IST)
+ * The phrases Facebook, LinkedIn and X search now. Each phrase costs money (a
+ * run on Facebook, posts on the others), so each run searches `perRun` of them and the next run (9 AM / 9 PM IST)
  * the next ones, so every phrase is searched each day or two. Stays the same
  * within a run window, so the cache key does too.
  */
-export function facebookSearchTerms(
+export function phrasesForRun(
   profile: { facebookPhrases?: string[] | null; keywords: string[] },
   perRun: number,
   now = Date.now(),

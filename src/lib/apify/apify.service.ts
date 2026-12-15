@@ -8,6 +8,8 @@ export interface ActorRunResult {
   items: Record<string, any>[]
   /** Apify's status message: actors report quota problems here, with an empty dataset */
   statusMessage: string
+  /** SUCCEEDED, FAILED, TIMED-OUT or ABORTED: a run that failed doesn't throw */
+  status: string
 }
 
 const SAMPLES_DIR = path.join(process.cwd(), 'samples')
@@ -50,7 +52,7 @@ export class ApifyService {
         .listItems({ limit })
       const statusMessage = run.statusMessage ?? run.status
       this.logger.log(`Run ${run.id} finished with ${items.length} items (${statusMessage})`)
-      return { items, statusMessage }
+      return { items, statusMessage, status: run.status }
     } catch (err) {
       void this.monitoring.recordServiceError('apify')
       throw err
