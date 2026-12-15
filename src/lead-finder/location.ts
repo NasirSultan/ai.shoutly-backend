@@ -5,8 +5,8 @@ import { prisma } from '../lib/prisma'
  * Location-aware leads. The business sets where it is (country, state, city)
  * and how far it serves (`LeadArea`). Two things follow from that:
  *
- * 1. Search: an extra Reddit run in local subreddits and Facebook phrases with
- *    the place name ("web developer kolkata"), see `localSearchPlan`.
+ * 1. Search: an extra Reddit run in local subreddits and phrases with
+ *    the place name ("web developer kolkata") on the other platforms, see `localSearchPlan`.
  * 2. Matching: the AI reads each post's place (city/state/country), which is
  *    compared with the business's place names, see `matchLocation`.
  *
@@ -89,7 +89,7 @@ export function matchLocation(post: PostPlace, names: PlaceNames | null): LeadLo
   return 'OUTSIDE'
 }
 
-/** The place name searched with on Facebook for the business's area. */
+/** The place name searched with for the business's area. */
 export function searchPlaceFor(profile: Pick<SearchProfile, 'area' | 'city' | 'state' | 'country'>): string | null {
   const pick =
     profile.area === 'NEARBY'
@@ -103,26 +103,29 @@ export function searchPlaceFor(profile: Pick<SearchProfile, 'area' | 'city' | 's
   return place ? place : null
 }
 
-/** How many of the first search phrases also get a place-name version on Facebook. */
+/** How many of the first search phrases also get a place-name version. */
 const LOCAL_FACEBOOK_PHRASES = 2
 
 export interface LocalSearchPlan {
   /** Extra Reddit run in these subreddits (empty = none) */
   subreddits: string[]
-  /** Facebook phrases with the place name, searched before the normal ones */
+  /** Facebook and LinkedIn phrases with the place name, searched before the normal ones */
   facebookQueries: string[]
+  /** The place name itself (X searches it next to the phrase) */
+  place: string | null
 }
 
 export function localSearchPlan(
   profile: Pick<SearchProfile, 'area' | 'city' | 'state' | 'country' | 'keywords' | 'localSubreddits'>,
 ): LocalSearchPlan {
-  if (profile.area === 'WORLDWIDE') return { subreddits: [], facebookQueries: [] }
+  if (profile.area === 'WORLDWIDE') return { subreddits: [], facebookQueries: [], place: null }
   const place = searchPlaceFor(profile)
   return {
     subreddits: profile.localSubreddits,
     facebookQueries: place
       ? profile.keywords.slice(0, LOCAL_FACEBOOK_PHRASES).map((k) => `${k} ${place}`.toLowerCase())
       : [],
+    place,
   }
 }
 

@@ -16,7 +16,7 @@ export { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE }
 
 // A search fetched this recently (e.g. the user just searched) is not fetched again.
 const SKIP_IF_FETCHED_WITHIN_MINUTES = 60
-// Users searched at the same time; the fetch worker also runs 2 at a time.
+// Users searched at the same time; the fetch worker runs 4 fetches at a time.
 const LANES = 2
 // Longest wait for one user's fetches (Apify + AI) before counting them as failed.
 const MAX_FETCH_WAIT_MS = 20 * 60_000
@@ -47,7 +47,7 @@ export interface AutoRunSummary {
 /**
  * At 9 AM and 9 PM IST, finds leads for every user with Lead Finder access:
  * rebuilds their profile from their latest Website Analysis keywords and
- * location, searches Reddit/Facebook, and adds new buyers, up to 10 a day.
+ * location, searches every platform, and adds new buyers, up to 10 a day.
  * Each user's result is recorded: if it failed, "Get leads" turns on for them
  * (see daily-search.ts).
  * Off when LEAD_FINDER_AUTO_SEARCH=false, and with the other crons when
@@ -231,8 +231,9 @@ export class LeadFinderAutoSearchService {
    */
   private async waitForApifyBudget(profile: SearchProfile) {
     const { facebookQueries } = leadFinderConfig()
-    // Most calls one search can make: Reddit = main + local; Facebook = one per query.
-    const needed: Partial<Record<LeadPlatform, number>> = { REDDIT: 2, FACEBOOK: facebookQueries }
+    // Most calls one search can make: Reddit = main + local; Facebook = one per
+    // query; LinkedIn and X = one run for all phrases.
+    const needed: Partial<Record<LeadPlatform, number>> = { REDDIT: 2, FACEBOOK: facebookQueries, LINKEDIN: 1, X: 1 }
     const deadline = Date.now() + MAX_BUDGET_WAIT_MS
     for (;;) {
       let fits = true

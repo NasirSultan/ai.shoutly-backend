@@ -48,7 +48,8 @@ export function uniqueByPerson<T extends Poster>(posts: T[]): T[] {
 
 /**
  * Picks the new leads of a search. Each platform gets an equal share of `max`
- * (10 = 5 + 5). When every platform is done (`allDone`), places left empty go
+ * (10 = 2 each for four platforms, rounded down so the last one to finish still
+ * gets its share). When every platform is done (`allDone`), places left empty go
  * to the best remaining posts of any platform.
  *
  * `found` is best first per platform; `used` has the platform of each lead
@@ -62,7 +63,7 @@ export function shareLeads<T extends RankedPost>(
   platformCount: number,
   allDone: boolean,
 ): T[] {
-  const share = Math.ceil(max / Math.max(platformCount, 1))
+  const share = Math.floor(max / Math.max(platformCount, 1))
   let room = Math.max(max - used.length, 0)
   const picked: T[] = []
   const left: T[] = []

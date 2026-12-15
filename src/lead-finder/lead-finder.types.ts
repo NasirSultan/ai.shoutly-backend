@@ -52,8 +52,10 @@ export interface LeadFetchJobData {
   topicKeywords?: string[]
   /** Location-aware search: an extra Reddit run in these subreddits */
   localSubreddits?: string[]
-  /** Location-aware search: Facebook phrases with the place name, searched first */
+  /** Location-aware search: Facebook and LinkedIn phrases with the place name, searched first */
   localFacebookQueries?: string[]
+  /** Location-aware search: the place name, searched on X together with the first phrases */
+  localPlace?: string | null
   lockToken: string
 }
 
@@ -64,6 +66,18 @@ export interface LeadFetchJobResult {
   genuineLeads: number
   /** New posts the AI couldn't classify this time (retried on the next fetch) */
   unclassified: number
+}
+
+const ALL_PLATFORMS: LeadPlatform[] = ['REDDIT', 'FACEBOOK', 'LINKEDIN', 'X']
+
+/**
+ * Platforms the automatic profiles search. LEAD_FINDER_PLATFORMS (e.g.
+ * "REDDIT,FACEBOOK") switches some off; each profile follows at its next search.
+ */
+export function enabledPlatforms(): LeadPlatform[] {
+  const wanted = (process.env.LEAD_FINDER_PLATFORMS ?? '').split(',').map((p) => p.trim().toUpperCase())
+  const enabled = ALL_PLATFORMS.filter((p) => wanted.includes(p))
+  return enabled.length ? enabled : ALL_PLATFORMS
 }
 
 export const leadFinderConfig = () => ({
@@ -88,6 +102,14 @@ export const leadFinderConfig = () => ({
   facebookLimit: Number(process.env.LEAD_FINDER_FACEBOOK_LIMIT ?? 10),
   /** Facebook phrases per search; the rest are searched in the next runs (rotation). Fixed in code, not set by env. */
   facebookQueries: 4,
+  /** Posts per LinkedIn phrase (the actor's minimum is 10) */
+  linkedinLimit: Number(process.env.LEAD_FINDER_LINKEDIN_LIMIT ?? 10),
+  /** LinkedIn phrases per search, place-name ones included. LinkedIn costs the most per post. Fixed in code, not set by env. */
+  linkedinQueries: 4,
+  /** Posts per X search, which covers up to 4 phrases (the actor's minimum is 20) */
+  xLimit: Number(process.env.LEAD_FINDER_X_LIMIT ?? 30),
+  /** X phrases per search: more, because exact wording finds few posts and they are cheap. Fixed in code, not set by env. */
+  xQueries: 8,
   userFetchesPerMin: Number(process.env.LEAD_FINDER_USER_FETCHES_PER_MIN ?? 4),
   /** Most Apify runs per platform per hour (safety limit against high bills). Fixed in code, not set by env. */
   apifyCallsPerHour: 100,

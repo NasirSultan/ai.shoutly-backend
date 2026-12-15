@@ -4,7 +4,7 @@ import { LeadPlatform } from '@prisma/client'
 import { AiUsageLogService } from '../ai-usage/ai-usage-log.service'
 import { prisma } from '../lib/prisma'
 import { MonitoringService } from '../monitoring/monitoring.service'
-import { escapePostText } from './lead-classifier.service'
+import { escapePostText, sourceLine } from './lead-classifier.service'
 import { assertLeadFinderAccess, LeadFinderUser } from './lead-finder-access'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 
@@ -12,6 +12,8 @@ import { LeadFinderLimitsService } from './lead-finder-limits.service'
 const CHAT_MODEL = 'deepseek-chat'
 const MAX_POST_CHARS = 3000
 const MAX_REPLY_CHARS = 1500
+// Longest post on X without a paid account
+const MAX_X_REPLY_CHARS = 280
 
 const deepseek = new OpenAI({
   apiKey: process.env.DEEPSEEK_API_KEY,
@@ -40,13 +42,16 @@ const PLATFORM_RULES: Record<LeadPlatform, string> = {
     'Platform: Reddit. Sound like a helpful community member, casual and direct. Do not include any links or the website: many subreddits remove self-promotion. Invite them to DM instead.',
   FACEBOOK:
     'Platform: Facebook. Friendly and warm. You may mention the website once at the end if one is given.',
+  LINKEDIN:
+    'Platform: LinkedIn. Professional but personal, as one business person commenting on another\'s post. You may mention the website once at the end if one is given. Invite them to send a message.',
+  X: 'Platform: X (Twitter). This replaces the length rule above: the whole reply must be under 260 characters, one or two short sentences. Casual and direct, no links or website. Invite them to DM.',
 }
 
 /** Cuts a reply that runs long at the last sentence end before the limit. */
-export function tidyReply(text: string): string {
+export function tidyReply(text: string, maxChars = MAX_REPLY_CHARS): string {
   let reply = text.trim().replace(/^["“]|["”]$/g, '').trim()
-  if (reply.length > MAX_REPLY_CHARS) {
-    const cut = reply.slice(0, MAX_REPLY_CHARS)
+  if (reply.length > maxChars) {
+    const cut = reply.slice(0, maxChars)
     const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '))
     reply = end > 0 ? cut.slice(0, end + 1) : cut
   }
@@ -74,11 +79,11 @@ export function buildReplyMessage(c: ReplyContext): string {
     b.name ? `Name: ${b.name}` : null,
     b.summary ? `Background (context only; offer nothing from here that is not in Services): ${b.summary}` : null,
     b.offers.length ? `Services: ${b.offers.join('; ')}` : null,
-    b.website && c.platform !== 'REDDIT' ? `Website: ${b.website}` : null,
+    b.website && c.platform !== 'REDDIT' && c.platform !== 'X' ? `Website: ${b.website}` : null,
   ].filter(Boolean)
 
   const postLines = [
-    c.source ? `Where: ${c.platform === 'REDDIT' ? 'r/' : ''}${c.source}` : null,
+    sourceLine(c.platform, c.source),
     c.author ? `Posted by: ${c.author}` : null,
     c.title ? `Title: ${c.title}` : null,
     c.body ? c.body.slice(0, MAX_POST_CHARS) : '(no text)',
@@ -152,13 +157,13 @@ export class LeadReplyService {
       },
     })
 
-    const reply = await this.generate(user.id, lead.id, message)
+    const reply = await this.generate(user.id, lead.id, message, lead.rawPost.platform)
     const generatedAt = new Date()
     await prisma.finderLead.update({ where: { id: lead.id }, data: { reply, replyGeneratedAt: generatedAt } })
     return { leadId: lead.id, reply, generatedAt, cached: false, replyingAs }
   }
 
-  private async generate(userId: string, leadId: string, message: string): Promise<string> {
+  private async generate(userId: string, leadId: string, message: string, platform: LeadPlatform): Promise<string> {
     try {
       const completion = await deepseek.chat.completions.create({
         model: CHAT_MODEL,
@@ -178,7 +183,7 @@ export class LeadReplyService {
         completionTokens: completion.usage?.completion_tokens ?? 0,
         metadata: { step: 'lead_finder_reply', leadId },
       })
-      const reply = tidyReply(completion.choices[0]?.message?.content ?? '')
+      const reply = tidyReply(completion.choices[0]?.message?.content ?? '', platform === 'X' ? MAX_X_REPLY_CHARS : undefined)
       if (reply) return reply
       this.logger.warn(`DeepSeek returned an empty reply for lead ${leadId}`)
     } catch (err: any) {

@@ -67,12 +67,13 @@ describe('local search plan', () => {
     expect(localSearchPlan(profile)).toEqual({
       subreddits: ['kolkata', 'westbengal'],
       facebookQueries: ['need a website built kolkata', 'hiring web developer kolkata'],
+      place: 'Kolkata',
     })
     expect(localSearchPlan({ ...profile, area: 'STATE' }).facebookQueries[0]).toBe('need a website built west bengal')
   })
 
   it('adds nothing for a worldwide business', () => {
-    expect(localSearchPlan({ ...profile, area: 'WORLDWIDE' })).toEqual({ subreddits: [], facebookQueries: [] })
+    expect(localSearchPlan({ ...profile, area: 'WORLDWIDE' })).toEqual({ subreddits: [], facebookQueries: [], place: null })
   })
 
   it('gives a local search its own cache key, shared by users in the same place', () => {
@@ -82,7 +83,7 @@ describe('local search plan', () => {
     expect(local).not.toBe(plain)
     expect(local).toBe(same)
     // No local search: the key is exactly what it was before this feature.
-    expect(buildQueryKey('REDDIT', ['web development'], [], undefined, { subreddits: [], facebookQueries: [] })).toBe(plain)
+    expect(buildQueryKey('REDDIT', ['web development'], [], undefined, { subreddits: [], facebookQueries: [], place: null })).toBe(plain)
   })
 })
 

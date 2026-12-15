@@ -78,7 +78,7 @@ import { DemoAccountsModule } from './demo-accounts/demo-accounts.module'
   MonitoringCoreModule,
   MonitoringModule,
   AdminAgentModule,
-  // Lead Finder: Reddit/Facebook leads (paid plans)
+  // Lead Finder: Reddit, Facebook, LinkedIn and X leads (paid plans)
   SearchProfilesModule,
   LeadFinderModule,
   DemoAccountsModule,

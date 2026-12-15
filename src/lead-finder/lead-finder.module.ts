@@ -14,9 +14,11 @@ import { LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
 import { LeadFinderService } from './lead-finder.service'
 import { LeadReplyService } from './lead-reply.service'
 import { FacebookSource } from './sources/facebook.source'
+import { LinkedinSource } from './sources/linkedin.source'
 import { RedditSource } from './sources/reddit.source'
+import { XSource } from './sources/x.source'
 
-// Lead Finder: public Reddit/Facebook posts from people looking to hire.
+// Lead Finder: public Reddit, Facebook, LinkedIn and X posts from people looking to hire.
 // The fetch worker runs inside the API process, like the post publishing worker.
 @Module({
   imports: [AuthModule, RedisModule, AiUsageLogModule, ApifyModule, SearchProfilesModule],
@@ -32,6 +34,8 @@ import { RedditSource } from './sources/reddit.source'
     LeadFinderAutoSearchService,
     RedditSource,
     FacebookSource,
+    LinkedinSource,
+    XSource,
   ],
   // Used by the demo accounts list to count finished demo searches.
   exports: [LeadFinderService],

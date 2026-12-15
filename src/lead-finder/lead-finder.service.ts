@@ -9,7 +9,7 @@ import { currentDayStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { leadFinderConfig } from './lead-finder.types'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
-import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, facebookSearchTerms, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, phrasesForRun, normalizeTerms, queryKeyFromJobId } from './query-key'
 import { ListLeadsDto } from './dto/list-leads.dto'
 import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
 import { copyCounts } from './spam-groups'
@@ -181,9 +181,9 @@ export class LeadFinderService {
     }
 
     if (state === 'failed') {
-      // Reddit/Facebook or the AI failed: show the most recent saved results,
+      // The platform or the AI failed: show the most recent saved results,
       // marked "may be outdated" in the UI.
-      // Its free places also go to the other platform once that is done.
+      // Its free places also go to the other platforms once they are done.
       await this.attachPools(user, profile, await this.settledPlatforms(user.id, profile, platform))
       return {
         jobId,
@@ -418,8 +418,8 @@ export class LeadFinderService {
    * reset (status stays Replied/Dismissed).
    *
    * Up to `maxNewLeads` a day (9 AM to 9 AM IST, both runs), shared equally
-   * between the platforms so one can't use up the other's places. Places a
-   * platform can't fill go to the other, once `platforms` has all of them.
+   * between the platforms so one can't use up the others' places. Places a
+   * platform can't fill go to the others, once `platforms` has all of them.
    * Places still free then go to matching buyers other searches found.
    *
    * `report.stats.heldBack`: buyers of `report.platform` not added because the
@@ -797,17 +797,28 @@ export class LeadFinderService {
     )
   }
 
-  /** Reddit searches every phrase in one run; Facebook a few per run, in turns. */
+  /** Reddit searches every keyword in one run; the others a few buyer phrases per run, in turns. */
   private searchTermsFor(profile: SearchProfile, platform: LeadPlatform): string[] {
-    return platform === 'FACEBOOK' ? facebookSearchTerms(profile, leadFinderConfig().facebookQueries) : profile.keywords
+    const { facebookQueries, linkedinQueries, xQueries } = leadFinderConfig()
+    switch (platform) {
+      case 'FACEBOOK':
+        return phrasesForRun(profile, facebookQueries)
+      case 'LINKEDIN':
+        // The place-name phrases take some of the places, so turns are of what is left.
+        return phrasesForRun(profile, Math.max(linkedinQueries - localSearchPlan(profile).facebookQueries.length, 1))
+      case 'X':
+        return phrasesForRun(profile, xQueries)
+      default:
+        return profile.keywords
+    }
   }
 
   /** The location-aware part of a fetch job, only for the platform it applies to. */
   private localJobData(profile: SearchProfile, platform: LeadPlatform) {
     const plan = localSearchPlan(profile)
-    return platform === 'REDDIT'
-      ? { localSubreddits: plan.subreddits }
-      : { localFacebookQueries: plan.facebookQueries }
+    if (platform === 'REDDIT') return { localSubreddits: plan.subreddits }
+    if (platform === 'X') return { localPlace: plan.place }
+    return { localFacebookQueries: plan.facebookQueries }
   }
 }
 

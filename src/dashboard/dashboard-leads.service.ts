@@ -74,6 +74,8 @@ export class DashboardLeadsService {
               'lastWeek', count(*) FILTER (WHERE l."createdAt" >= ${ts(lastWeekStart)} AND l."createdAt" < ${ts(weekStart)}),
               'reddit', count(*) FILTER (WHERE p.platform = 'REDDIT'),
               'facebook', count(*) FILTER (WHERE p.platform = 'FACEBOOK'),
+              'linkedin', count(*) FILTER (WHERE p.platform::text = 'LINKEDIN'),
+              'x', count(*) FILTER (WHERE p.platform::text = 'X'),
               'positive', count(*) FILTER (WHERE p.sentiment = 'POSITIVE'),
               'neutral', count(*) FILTER (WHERE p.sentiment = 'NEUTRAL'),
               'negative', count(*) FILTER (WHERE p.sentiment = 'NEGATIVE')
@@ -120,7 +122,7 @@ export class DashboardLeadsService {
         lastWeek: c.lastWeek,
         growthPct: percent(c.thisWeek - c.lastWeek, c.lastWeek),
       },
-      byPlatform: { reddit: c.reddit, facebook: c.facebook },
+      byPlatform: { reddit: c.reddit, facebook: c.facebook, linkedin: c.linkedin, x: c.x },
       bySentiment: { positive: c.positive, neutral: c.neutral, negative: c.negative },
       thisWeek: {
         start: dayKey(weekStart),
