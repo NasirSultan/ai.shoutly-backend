@@ -510,7 +510,15 @@ export class LeadFinderService {
       known.push(...kept.filter((p) => owned.keys.has(p.dedupeKey)))
       fresh.push({ platform, posts: newPeople(kept, owned) })
     }
-    const best = shareLeads(fresh, used, max, profile.platforms.length, allDone)
+    const best = await this.pickChecked(profile, (rejected) =>
+      shareLeads(
+        fresh.map((f) => ({ ...f, posts: f.posts.filter((p) => !rejected.has(p.id)) })),
+        used,
+        max,
+        profile.platforms.length,
+        allDone,
+      ),
+    )
     if (report) {
       const chosen = new Set(best.map((p) => p.id))
       const own = fresh.find((f) => f.platform === report.platform)
@@ -527,7 +535,11 @@ export class LeadFinderService {
         const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
         matches.push(...posts.filter(notExcluded))
       }
-      added += await this.createLeads(userId, profile.id, newPeople(matches, ownedNow).slice(0, savedRoom))
+      const ranked = newPeople(matches, ownedNow)
+      const picked = await this.pickChecked(profile, (rejected) =>
+        ranked.filter((p) => !rejected.has(p.id)).slice(0, savedRoom),
+      )
+      added += await this.createLeads(userId, profile.id, picked)
     }
 
     // Fewer than `minLeads` open leads: top up with the best buyers that
@@ -550,7 +562,10 @@ export class LeadFinderService {
           })
           candidates.push(...posts.filter(notExcluded))
         }
-        const fill = newPeople(candidates, ownedNow).slice(0, Math.min(minLeads - open, room))
+        const ranked = newPeople(candidates, ownedNow)
+        const fill = await this.pickChecked(profile, (rejected) =>
+          ranked.filter((p) => !rejected.has(p.id)).slice(0, Math.min(minLeads - open, room)),
+        )
         added += await this.createLeads(userId, profile.id, fill)
       }
     }
@@ -616,6 +631,57 @@ export class LeadFinderService {
       skipDuplicates: true,
     })
     return scores.size
+  }
+
+  /**
+   * The final check before leads are given: `pick` chooses leads without the
+   * posts rejected so far; the AI looks at that choice once more, and posts it
+   * clearly rejects make room for the next best ones. "Unsure" is kept. Each
+   * verdict is saved per profile, so a post is checked once per business.
+   */
+  private async pickChecked<T extends SelectedPost>(
+    profile: SearchProfile,
+    pick: (rejected: Set<string>) => T[],
+  ): Promise<T[]> {
+    const rejected = new Set<string>()
+    const passed = new Set<string>()
+    for (let round = 0; round < FINAL_CHECK_ROUNDS; round++) {
+      const picked = pick(rejected)
+      const toCheck = picked.filter((p) => !passed.has(p.id))
+      const rejectedNow = await this.finalCheckRejects(profile, toCheck)
+      toCheck.forEach((p) => !rejectedNow.includes(p.id) && passed.add(p.id))
+      if (!rejectedNow.length) return picked
+      rejectedNow.forEach((id) => rejected.add(id))
+    }
+    return pick(rejected)
+  }
+
+  /** Ids of posts the final check clearly rejects for this profile. Fails open (nothing rejected). */
+  private async finalCheckRejects(profile: SearchProfile, posts: SelectedPost[]): Promise<string[]> {
+    if (!posts.length) return []
+    const key = (postId: string) => `lf:final:${profile.id}:${postId}`
+    const verdicts = new Map<string, string>()
+    try {
+      const client = this.redis.getClient()
+      const saved = await Promise.all(posts.map((p) => client.get(key(p.id))))
+      saved.forEach((v, i) => v && verdicts.set(posts[i].id, String(v)))
+    } catch {
+      // Cache down: ask again.
+    }
+    const unchecked = posts.filter((p) => !verdicts.has(p.id))
+    if (unchecked.length) {
+      const topic = profile.topicKeywords.length ? profile.topicKeywords : profile.keywords
+      const fresh = await this.classifier.finalCheck(unchecked, topic)
+      for (const [postId, verdict] of fresh) {
+        verdicts.set(postId, verdict)
+        try {
+          await this.redis.getClient().set(key(postId), verdict, { EX: FINAL_CHECK_CACHE_SECONDS })
+        } catch {
+          // Not saved: checked again next time.
+        }
+      }
+    }
+    return posts.filter((p) => verdicts.get(p.id) === 'no').map((p) => p.id)
   }
 
   /**
@@ -873,6 +939,11 @@ function snippet(body: string, max = 320) {
   return clean.length > max ? `${clean.slice(0, max).trimEnd()}…` : clean
 }
 
+// The final check looks again at most this many times per pick (each time only at new posts).
+const FINAL_CHECK_ROUNDS = 4
+// A verdict is about the post and the business, so it is kept for a month.
+const FINAL_CHECK_CACHE_SECONDS = 30 * 24 * 60 * 60
+
 interface OwnedLeads {
   keys: Set<string>
   people: Set<string>
@@ -897,6 +968,7 @@ function rankedPostSelect(queryKey: string) {
     intentScore: true,
     title: true,
     body: true,
+    source: true,
     poolLinks: { where: { queryKey }, select: { relevance: true } },
   } satisfies Prisma.SocialRawPostSelect
 }

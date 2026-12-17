@@ -65,7 +65,7 @@ describe('demo account lead search', () => {
     }
     queue = { add: jest.fn(), getJob: jest.fn(async () => ({ getState: async () => jobState, finishedOn: Date.now() })) }
     const limits = { takeUserFetch: jest.fn(), acquireFetchLock: jest.fn(async () => 't'), setLockedJob: jest.fn() }
-    service = new LeadFinderService(queue, limits as any, redis, { scoreRelevance: async () => new Map() } as any)
+    service = new LeadFinderService(queue, limits as any, redis, { scoreRelevance: async () => new Map(), finalCheck: async () => new Map() } as any)
     service.getOwnedProfile = async (_u: string, id: string) => profiles[id]
     db.leadPool.findUnique.mockResolvedValue(null)
     db.searchProfile.findMany.mockResolvedValue(Object.values(profiles))
