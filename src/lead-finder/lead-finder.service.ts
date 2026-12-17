@@ -16,6 +16,8 @@ import { copyCounts } from './spam-groups'
 import { byMatch, personKey, shareLeads, uniqueByKey, uniqueByPerson, visibleLeads } from './lead-selection'
 import { UpdateLeadDto } from './dto/update-lead.dto'
 import { readSearchState } from './search-state'
+import { LEADS_PAGE_SIZE, dropdownCounts, leadsPage, leadsPageSkip } from './pagination'
+import { dateRanges, selectedDateFilter, selectedDateRange } from './date-filter'
 import { DEMO_MAX_LEADS, DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
 
 type AuthUser = LeadFinderUser
@@ -199,39 +201,54 @@ export class LeadFinderService {
   }
 
   async listLeads(user: AuthUser, q: ListLeadsDto) {
-    const page = q.page ?? 1
-    const pageSize = q.pageSize ?? 30
+    // Always 10 leads per request; a pageSize sent by the app is ignored.
+    const skip = leadsPageSkip(q.page)
     const { staleDays, minScore, minRelevance } = leadFinderConfig()
     const staleBefore = new Date(Date.now() - staleDays * 86_400_000)
 
     const locationMatches = matchesForFilter(q.location)
-    const rawPost: Prisma.SocialRawPostWhereInput = {}
-    if (q.platform) rawPost.platform = q.platform
-    if (q.sentiment) rawPost.sentiment = q.sentiment
+    // Date filter: by the day the lead was found, IST. Bad dates are a 400 here.
+    const ranges = dateRanges(Date.now(), q.from, q.to)
+    const dateFilter = selectedDateFilter(q.date, q.from, q.to)
+    const dateRange = selectedDateRange(dateFilter, ranges)
+
+    const otherRawPost: Prisma.SocialRawPostWhereInput = {}
+    if (q.sentiment) otherRawPost.sentiment = q.sentiment
+    const rawPost: Prisma.SocialRawPostWhereInput = { ...otherRawPost, ...(q.platform ? { platform: q.platform } : {}) }
 
     // Possible spam is hidden unless asked for; every count below follows it.
     const spamFilter: Prisma.SocialRawPostWhereInput = { spamReason: q.spam === 'only' ? { not: null } : null }
-    const where: Prisma.FinderLeadWhereInput = {
+    // Every filter except platform and date: the base of the dropdown counts.
+    const withoutPlatformAndDate: Prisma.FinderLeadWhereInput = {
       ...visibleLeads(user.id),
       ...(q.status ? { status: q.status } : {}),
       ...(q.profileId ? { profiles: { some: { profileId: q.profileId } } } : {}),
-      rawPost: { ...rawPost, ...spamFilter },
+      rawPost: { ...otherRawPost, ...spamFilter },
       ...(locationMatches ? { locationMatch: { in: locationMatches } } : {}),
     }
+    const where: Prisma.FinderLeadWhereInput = {
+      ...withoutPlatformAndDate,
+      rawPost: { ...rawPost, ...spamFilter },
+      ...(dateRange ? { createdAt: dateRange } : {}),
+    }
     const newest: Prisma.FinderLeadOrderByWithRelationInput[] = [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
-    const orderBy: Prisma.FinderLeadOrderByWithRelationInput[] =
-      q.sort === 'score'
-        ? [{ score: 'desc' }, { createdAt: 'desc' }]
+    // `id` last: leads created together share createdAt, and without a unique
+    // tie-breaker one lead could show on two pages and another on none.
+    const orderBy: Prisma.FinderLeadOrderByWithRelationInput[] = [
+      ...(q.sort === 'score'
+        ? [{ score: 'desc' as const }, { createdAt: 'desc' as const }]
         : q.sort === 'nearest'
-          ? [{ locationMatch: 'asc' }, ...newest] // enum is declared closest-first
-          : newest
+          ? [{ locationMatch: 'asc' as const }, ...newest] // enum is declared closest-first
+          : newest),
+      { id: 'asc' },
+    ]
 
-    const [leads, total, counts, byLocation, spamCount] = await Promise.all([
+    const [leads, total, counts, byLocation, spamCount, facets] = await Promise.all([
       prisma.finderLead.findMany({
         where,
         orderBy,
-        skip: (page - 1) * pageSize,
-        take: pageSize,
+        skip,
+        take: LEADS_PAGE_SIZE,
         include: {
           rawPost: true,
           profiles: { include: { profile: { select: { id: true, name: true } } } },
@@ -252,7 +269,19 @@ export class LeadFinderService {
       }),
       // For the "N hidden as possible spam" link: same filters, spam only.
       prisma.finderLead.count({ where: { ...where, rawPost: { ...rawPost, spamReason: { not: null } } } }),
+      // Platform and date dropdown counts: one small query (found date and
+      // platform only), counted below. A user has at most a few hundred leads.
+      prisma.finderLead.findMany({
+        where: withoutPlatformAndDate,
+        select: { createdAt: true, rawPost: { select: { platform: true } } },
+      }),
     ])
+    const { platformCounts, dateCounts } = dropdownCounts(
+      facets.map((f) => ({ createdAt: f.createdAt, platform: f.rawPost.platform })),
+      q.platform,
+      dateRange,
+      ranges,
+    )
     const copies = await copyCounts(leads.map((l) => l.rawPost.dedupeKey))
     const locationCounts = { NEARBY: 0, STATE: 0, COUNTRY: 0, UNKNOWN: 0, OUTSIDE: 0 } as Record<LeadLocationMatch, number>
     byLocation.forEach((c) => (locationCounts[c.locationMatch] = c._count._all))
@@ -270,12 +299,16 @@ export class LeadFinderService {
     counts.forEach((c) => (statusCounts[c.status] = c._count._all))
 
     return {
-      page,
-      pageSize,
-      total,
+      // page, pageSize (always 10), total, totalPages, hasNextPage, hasPrevPage
+      ...leadsPage(q.page, total),
       statusCounts,
       locationCounts,
       spamCount,
+      // Each ignores its own filter and follows all the others.
+      platformCounts,
+      dateCounts,
+      // The date option applied (from/to without `date` mean custom)
+      date: dateFilter,
       leads: leads.map((l) => ({
         id: l.id,
         status: l.status,
