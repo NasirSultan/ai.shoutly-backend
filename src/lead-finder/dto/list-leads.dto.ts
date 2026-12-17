@@ -1,8 +1,9 @@
 import { Type } from 'class-transformer'
-import { IsEnum, IsIn, IsInt, IsOptional, IsUUID, Matches, Max, Min } from 'class-validator'
+import { IsEnum, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator'
 import { FinderLeadStatus, LeadPlatform, LeadSentiment } from '@prisma/client'
 import type { LocationFilter } from '../location'
 import { DATE_FILTERS, DateFilter } from '../date-filter'
+import { MAX_SEARCH_CHARS } from '../search'
 
 export class ListLeadsDto {
   @IsOptional()
@@ -30,6 +31,12 @@ export class ListLeadsDto {
   @IsOptional()
   @IsIn(['hide', 'only'])
   spam?: 'hide' | 'only'
+
+  /** Words to find in the post (title, text, author, summary, need, where posted); all must match */
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SEARCH_CHARS)
+  search?: string
 
   /** By the day the lead was found (IST). custom uses `from` / `to`. */
   @IsOptional()

@@ -18,6 +18,7 @@ import { UpdateLeadDto } from './dto/update-lead.dto'
 import { readSearchState } from './search-state'
 import { LEADS_PAGE_SIZE, dropdownCounts, leadsPage, leadsPageSkip } from './pagination'
 import { dateRanges, selectedDateFilter, selectedDateRange } from './date-filter'
+import { cleanSearch, searchWhere } from './search'
 import { DEMO_MAX_LEADS, DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
 
 type AuthUser = LeadFinderUser
@@ -218,9 +219,13 @@ export class LeadFinderService {
 
     // Possible spam is hidden unless asked for; every count below follows it.
     const spamFilter: Prisma.SocialRawPostWhereInput = { spamReason: q.spam === 'only' ? { not: null } : null }
+    // Search: every word somewhere in the post. Every count below follows it.
+    const search = cleanSearch(q.search)
+    const searchFilter = searchWhere(search)
     // Every filter except platform and date: the base of the dropdown counts.
     const withoutPlatformAndDate: Prisma.FinderLeadWhereInput = {
       ...visibleLeads(user.id),
+      ...(searchFilter ?? {}),
       ...(q.status ? { status: q.status } : {}),
       ...(q.profileId ? { profiles: { some: { profileId: q.profileId } } } : {}),
       rawPost: { ...otherRawPost, ...spamFilter },
@@ -309,6 +314,8 @@ export class LeadFinderService {
       dateCounts,
       // The date option applied (from/to without `date` mean custom)
       date: dateFilter,
+      // The search text used (spaces tidied), null when none
+      search,
       leads: leads.map((l) => ({
         id: l.id,
         status: l.status,
