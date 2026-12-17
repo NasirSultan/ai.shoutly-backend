@@ -1,7 +1,8 @@
 import { Type } from 'class-transformer'
-import { IsEnum, IsIn, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator'
+import { IsEnum, IsIn, IsInt, IsOptional, IsUUID, Matches, Max, Min } from 'class-validator'
 import { FinderLeadStatus, LeadPlatform, LeadSentiment } from '@prisma/client'
 import type { LocationFilter } from '../location'
+import { DATE_FILTERS, DateFilter } from '../date-filter'
 
 export class ListLeadsDto {
   @IsOptional()
@@ -30,6 +31,21 @@ export class ListLeadsDto {
   @IsIn(['hide', 'only'])
   spam?: 'hide' | 'only'
 
+  /** By the day the lead was found (IST). custom uses `from` / `to`. */
+  @IsOptional()
+  @IsIn([...DATE_FILTERS])
+  date?: DateFilter
+
+  /** Custom range start, YYYY-MM-DD, included */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from?: string
+
+  /** Custom range end, YYYY-MM-DD, included */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to?: string
+
   @IsOptional()
   @IsIn(['newest', 'score', 'nearest'])
   sort?: 'newest' | 'score' | 'nearest'
@@ -40,6 +56,7 @@ export class ListLeadsDto {
   @Min(1)
   page?: number
 
+  /** Still accepted so older apps don't fail, but ignored: every page has 10 leads. */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
