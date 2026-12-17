@@ -21,7 +21,7 @@ describe('lead limit and team picks', () => {
   // Posts marked possible spam, returned only to the spam query
   let spamPosts: ReturnType<typeof post>[]
   const isSpamQuery = (args: any) => args?.where?.spamReason?.not === null
-  const classifier = { scoreRelevance: jest.fn() }
+  const classifier = { scoreRelevance: jest.fn(), finalCheck: jest.fn() }
   const service: any = new LeadFinderService({} as any, {} as any, {} as any, classifier as any)
   const attach = (role?: string) => service.attachPools({ id: 'u1', role }, profile, ['REDDIT'])
 
@@ -44,6 +44,29 @@ describe('lead limit and team picks', () => {
     spamPosts = []
     const normal = Array.from({ length: 15 }, (_, i) => post(i, 60 + i))
     db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? spamPosts : normal))
+    // Final check: keeps everything unless a test says otherwise
+    classifier.finalCheck.mockReset().mockResolvedValue(new Map())
+  })
+
+  describe('final check before leads are given', () => {
+    it('replaces a clear "no" with the next best buyer and keeps "unsure"', async () => {
+      classifier.finalCheck.mockImplementation(
+        async (posts: any[]) => new Map(posts.map((p) => [p.id, p.id === 'r14' ? 'no' : p.id === 'r13' ? 'unsure' : 'yes'])),
+      )
+      expect(await attach()).toBe(10)
+      expect(leads).not.toContain('k14')
+      expect(leads).toContain('k13')
+      // The next best buyer (k4) took the free place
+      expect(leads).toContain('k4')
+      // Only the new post was checked the second time
+      expect(classifier.finalCheck.mock.calls[1][0].map((p: any) => p.id)).toEqual(['r4'])
+    })
+
+    it('keeps every lead when the check fails', async () => {
+      classifier.finalCheck.mockResolvedValue(new Map())
+      expect(await attach()).toBe(10)
+      expect(leads[0]).toBe('k14')
+    })
   })
 
   it('adds at most 10, best first, and nothing more from the second platform', async () => {
