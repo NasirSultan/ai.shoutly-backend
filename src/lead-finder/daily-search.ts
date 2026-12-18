@@ -3,7 +3,7 @@ import { autoSearchEnabled, currentDayStart, nextRunAt } from './auto-search-sch
 
 // New leads come when the user searches ("Get leads"): up to 2 searches a day
 // (9 AM to 9 AM IST), 6 hours apart, until the day's 10 new leads are found.
-// Admins have the same limits. A failed search doesn't count, so the user can
+// Admins have no limits. A failed search doesn't count, so the user can
 // try again.
 export const SEARCHES_PER_DAY = 2
 /** Searching again sooner finds mostly the same posts. */
@@ -26,7 +26,7 @@ export interface AutoRun {
 export interface DailySearchState {
   /** Last time leads were searched for the user, manual or automatic */
   lastSearchedAt: string | null
-  /** Searches left today; 0 = none can start now (see nextSearchAt), null = no limit (local testing) */
+  /** Searches left today; 0 = none can start now (see nextSearchAt), null = no limit (admins) */
   searchesLeftToday: number | null
   /** 'first' = the user has never searched */
   searchReason: 'first' | null
@@ -53,7 +53,7 @@ export interface SearchHistory {
   searches: string[]
   lastManual: string | null
   auto: AutoRun | null
-  /** New leads the user can still get today */
+  /** New leads the user can still get today; Infinity = a user without limits (admins) */
   leadsLeft: number
 }
 
@@ -69,7 +69,7 @@ export function searchState({ searches, lastManual, auto, leadsLeft }: SearchHis
     lastAutoSearchAt: auto?.at ?? null,
     nextAutoSearchAt: autoSearchEnabled() ? nextRunAt(now).toISOString() : null,
   }
-  if (unlimitedSearches()) return base
+  if (leadsLeft === Infinity) return base
 
   const dayStart = currentDayStart(now).getTime()
   const dayEnd = dayStart + DAY_MS

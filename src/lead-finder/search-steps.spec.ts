@@ -3,7 +3,12 @@ jest.mock('../lib/prisma', () => ({ prisma: { leadPool: { findUnique: (...a: any
 jest.mock('./lead-classifier.service', () => ({ LeadClassifierService: class {} }))
 jest.mock('./lead-finder-access', () => ({ assertLeadFinderAccess: jest.fn() }))
 let left: number
-jest.mock('./lead-limit', () => ({ leadsLeftToday: async () => left, leadLimit: jest.fn(), newLeadsSince: jest.fn() }))
+jest.mock('./lead-limit', () => ({
+  hasNoLimits: (u: any) => u.role === 'SUPERADMIN',
+  leadsLeftToday: async (u: any) => (u.role === 'SUPERADMIN' ? Infinity : left),
+  leadLimit: jest.fn(),
+  newLeadsSince: jest.fn(),
+}))
 
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderService } from './lead-finder.service'
@@ -133,6 +138,18 @@ describe('"Get leads": saved buyers first, then the cheapest platforms', () => {
     queued = []
     await search()
     expect(searched()).toContain('FACEBOOK')
+  })
+
+  it('admins search every platform each time, as often as they like', async () => {
+    saved = 10
+    perStep = [10, 10, 10]
+    const admin = { id: 'u1', role: 'SUPERADMIN' }
+    for (let i = 0; i < 3; i++) {
+      queued = []
+      await service.requestLeads(admin, 'p1')
+      await jest.advanceTimersByTimeAsync(60_000)
+      expect(searched()).toEqual(['REDDIT', 'X', 'LINKEDIN', 'FACEBOOK'])
+    }
   })
 
   it('refuses when the day already has its 10 leads', async () => {

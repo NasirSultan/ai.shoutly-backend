@@ -7,7 +7,7 @@ import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFetchQueue } from './lead-fetch.queue'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { SEARCH_STEPS, leadFinderConfig } from './lead-finder.types'
-import { leadLimit, leadsLeftToday, newLeadsSince } from './lead-limit'
+import { hasNoLimits, leadLimit, leadsLeftToday, newLeadsSince } from './lead-limit'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
 import { buildFetchJobId, buildQueryKey, normalizeTerms, phrasesForRun, savedBuyersKey } from './query-key'
 import { PlatformProgress, SearchProgress, parseSearchJobId, readProgress, saveProgress, searchJobId } from './search-progress'
@@ -199,6 +199,7 @@ export class LeadFinderService {
    * their leads for the day:
    *  1. buyers any user's search already found (no Apify),
    *  2. then each group of SEARCH_STEPS; Facebook at most once a day per user.
+   * Admins have no limits, so their search goes through every platform.
    * What Apify finds is saved for every later search, of any user.
    */
   async searchInSteps(user: AuthUser, profile: SearchProfile, options: StepOptions): Promise<StepsResult> {
@@ -816,7 +817,7 @@ export class LeadFinderService {
       }
       const jobId = buildFetchJobId(queryKey, freshMinutes)
       try {
-        if (platform === 'FACEBOOK' && !(await this.limits.takeDailyFacebookSearch(user.id))) {
+        if (platform === 'FACEBOOK' && !hasNoLimits(user) && !(await this.limits.takeDailyFacebookSearch(user.id))) {
           await this.limits.releaseFetchLock(queryKey, token)
           fetches.push({ platform, jobId: null, skip: true })
           continue

@@ -93,8 +93,8 @@ describe('lead limit and team picks', () => {
     }
   })
 
-  it('gives admins the same limit', async () => {
-    expect(await attach('SUPERADMIN')).toBe(10)
+  it('does not limit admins', async () => {
+    expect(await attach('SUPERADMIN')).toBe(15)
   })
 
   it('adds related team picks first, inside the 10, and not twice', async () => {
