@@ -59,7 +59,11 @@ export function phrasesForRun(
   if (perRun <= 0 || phrases.length <= perRun) return phrases
   const groups = Math.ceil(phrases.length / perRun)
   // Counts run windows (9 AM / 9 PM IST): the n-th window searches group n.
-  const turn = Math.floor(currentRunStart(now).getTime() / TWELVE_HOURS_MS) % groups
+  const run = Math.floor(currentRunStart(now).getTime() / TWELVE_HOURS_MS)
+  // A platform may be searched only in the morning runs (the evening one is
+  // skipped when the day's leads are found). With an even number of groups that
+  // would repeat the same ones, so the order moves on by one each round.
+  const turn = (groups % 2 === 0 ? run + Math.floor(run / groups) : run) % groups
   return phrases.slice(turn * perRun, turn * perRun + perRun)
 }
 
@@ -70,21 +74,12 @@ export function buildFetchJobId(queryKey: string, freshMinutes: number, now = Da
 }
 
 /**
- * Job id for a search answered from saved posts: no queue job behind it, only
- * the time its results may be shown. Polled like a real fetch.
+ * Where the AI's scores of saved buyers are kept for one kind of business: the
+ * same keywords share them, so a post is scored once, whatever is searched.
  */
-export function buildCachedJobId(queryKey: string, readyAt: number): string {
-  return `${queryKey}-c${readyAt}`
-}
-
-/** When a saved-posts search is ready (ms), or null for a real fetch job. */
-export function cachedReadyAt(jobId: string): number | null {
-  const m = /-c(\d{13})$/.exec(jobId)
-  return m ? Number(m[1]) : null
-}
-
-export function queryKeyFromJobId(jobId: string): string {
-  return jobId.split('-')[0]
+export function savedBuyersKey(platform: LeadPlatform, topicKeywords: string[]): string {
+  const hash = createHash('sha256').update(JSON.stringify(normalizeTerms(topicKeywords))).digest('hex').slice(0, 32)
+  return `saved_${platform.toLowerCase()}_${hash}`
 }
 
 /**

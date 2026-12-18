@@ -3,7 +3,7 @@ const db: any = {
   finderLeadProfile: { createMany: jest.fn() },
   socialRawPost: { findMany: jest.fn() },
   leadTeamPick: { findMany: jest.fn() },
-  leadPool: { findUnique: jest.fn() },
+  leadPool: { findUnique: jest.fn(), upsert: jest.fn() },
   leadPoolPost: { createMany: jest.fn() },
 }
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
@@ -11,7 +11,7 @@ jest.mock('./lead-classifier.service', () => ({ LeadClassifierService: class {} 
 
 import { LeadFinderService, matchesTopic } from './lead-finder.service'
 
-const profile: any = { id: 'p1', platforms: ['REDDIT'], subreddits: [], keywords: ['pmp exam prep'], topicKeywords: ['pmp exam prep'], exclusions: [] }
+const profile: any = { id: 'p1', platforms: ['REDDIT'], subreddits: [], keywords: ['pmp exam prep'], topicKeywords: ['pmp exam prep'], exclusions: [], area: 'WORLDWIDE' }
 const post = (n: number, relevance: number) => ({
   id: `r${n}`, dedupeKey: `k${n}`, platform: 'REDDIT', author: `a${n}`, authorUrl: null, intentScore: 60, title: null, body: 'x', poolLinks: [{ relevance }],
 })
@@ -21,16 +21,20 @@ describe('lead limit and team picks', () => {
   // Posts marked possible spam, returned only to the spam query
   let spamPosts: ReturnType<typeof post>[]
   const isSpamQuery = (args: any) => args?.where?.spamReason?.not === null
+  // Buyers of other searches: not scored yet, or scored for this business (none, except in the tests about them)
+  const isUnscoredQuery = (args: any) => !!args?.where?.poolLinks?.none
+  const isSavedQuery = (args: any) => isUnscoredQuery(args) || !!args?.where?.poolLinks?.some?.queryKey?.startsWith('saved_')
   const classifier = { scoreRelevance: jest.fn(), finalCheck: jest.fn() }
   const service: any = new LeadFinderService({} as any, {} as any, {} as any, classifier as any)
-  const attach = (role?: string) => service.attachPools({ id: 'u1', role }, profile, ['REDDIT'])
+  // A whole search, with nothing new fetched from Apify.
+  service.startFetches = async () => []
+  const attach = async (role?: string, p = profile) =>
+    (await service.searchInSteps({ id: 'u1', role }, p, { reuseMinutes: 0, stepWaitMs: 0, pollMs: 0 })).leadsAdded
 
   beforeEach(() => {
     // A local .env may lift the daily cap for manual testing; these tests check the cap.
     delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES
     leads = []
-    // No saved pool: buyers from other searches are left out, except in the tests about them
-    db.leadPool.findUnique.mockResolvedValue(null)
     db.finderLead.count.mockImplementation(async () => leads.length)
     db.finderLead.findMany.mockImplementation(async () => 
       leads.map((k) => ({ dedupeKey: k, id: k, rawPost: { platform: 'REDDIT', author: `a${k.slice(1)}`, authorUrl: null } })),
@@ -43,7 +47,7 @@ describe('lead limit and team picks', () => {
     db.leadTeamPick.findMany.mockResolvedValue([])
     spamPosts = []
     const normal = Array.from({ length: 15 }, (_, i) => post(i, 60 + i))
-    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? spamPosts : normal))
+    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? spamPosts : isSavedQuery(args) ? [] : normal))
     // Final check: keeps everything unless a test says otherwise
     classifier.finalCheck.mockReset().mockResolvedValue(new Map())
   })
@@ -89,8 +93,8 @@ describe('lead limit and team picks', () => {
     }
   })
 
-  it('does not limit admins', async () => {
-    expect(await attach('SUPERADMIN')).toBe(15)
+  it('gives admins the same limit', async () => {
+    expect(await attach('SUPERADMIN')).toBe(10)
   })
 
   it('adds related team picks first, inside the 10, and not twice', async () => {
@@ -110,11 +114,12 @@ describe('lead limit and team picks', () => {
   it('strict profiles take only direct requests and no weaker top-up', async () => {
     db.socialRawPost.findMany.mockClear()
     db.socialRawPost.findMany.mockResolvedValue([])
-    await service.attachPools({ id: 'u1' }, { ...profile, strict: true }, ['REDDIT'])
+    await attach(undefined, { ...profile, strict: true })
+    const queries = db.socialRawPost.findMany.mock.calls.map((c: any) => c[0]).filter((q: any) => !isSavedQuery(q))
     // The lead query and the possible-spam query, no weaker top-up
-    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(2)
-    expect(db.socialRawPost.findMany.mock.calls[0][0].where).toMatchObject({ directRequest: true, spamReason: null })
-    expect(db.socialRawPost.findMany.mock.calls[1][0].where).toMatchObject({ directRequest: true, spamReason: { not: null } })
+    expect(queries).toHaveLength(2)
+    expect(queries[0].where).toMatchObject({ directRequest: true, spamReason: null })
+    expect(queries[1].where).toMatchObject({ directRequest: true, spamReason: { not: null } })
   })
 
   it('keeps possible spam out of the 10 and adds at most 5 of it to the hidden view', async () => {
@@ -138,13 +143,14 @@ describe('lead limit and team picks', () => {
     db.socialRawPost.findMany.mockClear()
     db.socialRawPost.findMany.mockResolvedValue([])
     await attach()
-    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(3)
+    // Saved buyers (new, scored), own search, possible spam, top-up (own, saved)
+    expect(db.socialRawPost.findMany).toHaveBeenCalledTimes(6)
     db.socialRawPost.findMany.mock.calls.forEach((c: any) => expect(c[0].where.directRequest).toBe(true))
   })
 
   it('adds one lead per person, now and in a later search', async () => {
     const same = [post(1, 70), post(2, 95), post(3, 80)].map((p) => ({ ...p, author: 'Sam', authorUrl: null }))
-    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) ? [] : same))
+    db.socialRawPost.findMany.mockImplementation(async (args: any) => (isSpamQuery(args) || isSavedQuery(args) ? [] : same))
     db.finderLead.findMany.mockImplementation(async () =>
       leads.map((k) => ({ dedupeKey: k, id: k, rawPost: { platform: 'REDDIT', author: 'Sam', authorUrl: null } })),
     )
@@ -157,38 +163,44 @@ describe('lead limit and team picks', () => {
     let own: ReturnType<typeof post>[]
     let others: ReturnType<typeof post>[]
     let scores: Record<string, number>
-    const isSavedQuery = (args: any) => !!args.where.poolLinks?.none
 
     beforeEach(() => {
       own = [post(1, 80), post(2, 75), post(3, 70)]
       others = Array.from({ length: 12 }, (_, i) => post(50 + i, 0))
       scores = Object.fromEntries(others.map((p, i) => [p.id, i < 9 ? 90 - i : 10]))
       const linked = new Map<string, number>()
-      db.leadPool.findUnique.mockResolvedValue({ queryKey: 'q' })
       db.leadPoolPost.createMany.mockReset().mockImplementation(async ({ data }: any) => {
         data.forEach((l: any) => linked.set(l.rawPostId, l.relevance))
       })
       classifier.scoreRelevance.mockReset().mockImplementation(async (posts: any[]) => new Map(posts.map((p) => [p.id, scores[p.id]])))
       db.socialRawPost.findMany.mockReset().mockImplementation(async (args: any) => {
         if (isSpamQuery(args)) return []
-        if (isSavedQuery(args)) return others.filter((p) => !linked.has(p.id))
+        if (isUnscoredQuery(args)) return others.filter((p) => !linked.has(p.id))
         const min = args.where.poolLinks.some.relevance.gte
-        const found = others.filter((p) => linked.has(p.id)).map((p) => ({ ...p, poolLinks: [{ relevance: linked.get(p.id)! }] }))
-        return [...own, ...found].filter((p) => p.poolLinks[0].relevance >= min)
+        const scored = others.filter((p) => linked.has(p.id)).map((p) => ({ ...p, poolLinks: [{ relevance: linked.get(p.id)! }] }))
+        return (isSavedQuery(args) ? scored : own).filter((p) => p.poolLinks[0].relevance >= min)
       })
     })
 
-    it('fill the places the search left, best match first, never above 10', async () => {
+    it('come first, best match first; the own search fills what is left, never above 10', async () => {
+      own = [...own, post(4, 65)]
       expect(await attach()).toBe(10)
-      expect(leads).toEqual(['k1', 'k2', 'k3', 'k50', 'k51', 'k52', 'k53', 'k54', 'k55', 'k56'])
+      expect(leads).toEqual(['k50', 'k51', 'k52', 'k53', 'k54', 'k55', 'k56', 'k57', 'k58', 'k1'])
       expect(await attach()).toBe(0)
       expect(classifier.scoreRelevance).toHaveBeenCalledTimes(1)
     })
 
-    it('are not checked when the search filled the day', async () => {
-      own = Array.from({ length: 10 }, (_, i) => post(i, 80))
-      expect(await attach()).toBe(10)
-      expect(classifier.scoreRelevance).not.toHaveBeenCalled()
+    it('for a local business, skip posts known to be from elsewhere', async () => {
+      const place = (placeCountry: string | null) => ({ placeCity: null, placeState: null, placeCountry })
+      others = others.slice(0, 3).map((p, i) => ({ ...p, ...place(['India', 'United States', null][i]) }))
+      const local = { ...profile, area: 'COUNTRY', country: 'India', placeNames: { nearby: [], state: [], country: ['india'] }, localSubreddits: [] }
+      db.finderLead.updateMany = jest.fn()
+      const findLeads = db.finderLead.findMany.getMockImplementation()
+      db.finderLead.findMany.mockImplementation(async (args: any) =>
+        (await findLeads(args)).map((l: any) => ({ ...l, locationMatch: 'UNKNOWN', rawPost: { ...l.rawPost, ...place(null) } })))
+      await attach(undefined, local)
+      expect(leads).toEqual(expect.arrayContaining(['k50', 'k52']))
+      expect(leads).not.toContain('k51')
     })
 
     it('are left out when unrelated', async () => {
@@ -198,7 +210,7 @@ describe('lead limit and team picks', () => {
 
     it('are only recent direct buyers, never spam', async () => {
       await attach()
-      const where = db.socialRawPost.findMany.mock.calls.map((c: any) => c[0]).find(isSavedQuery).where
+      const where = db.socialRawPost.findMany.mock.calls.map((c: any) => c[0]).find(isUnscoredQuery).where
       expect(where).toMatchObject({ platform: 'REDDIT', classification: 'GENUINE_LEAD', directRequest: true, spamReason: null })
       expect(Math.round((Date.now() - where.postedAt.gte.getTime()) / 86_400_000)).toBe(7)
     })

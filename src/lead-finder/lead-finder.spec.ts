@@ -1,4 +1,4 @@
-import { buildDedupeKey, buildFetchJobId, buildQueryKey, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildDedupeKey, buildFetchJobId, buildQueryKey, normalizeTerms } from './query-key'
 import { buildPostsBlock, parseClassifierReply, parseRelevanceReply } from './lead-classifier.service'
 import { buildRedditSearchQuery, normalizeRedditItem, toSearchTerm } from './sources/reddit.source'
 import { FACEBOOK_ACTORS } from './sources/facebook.source'
@@ -26,11 +26,11 @@ describe('query keys', () => {
     expect(buildQueryKey('REDDIT', ['x'], [], ['staff training'])).not.toBe(gym)
   })
 
-  it('round-trips the query key through the job id', () => {
+  it('builds job ids that the queue accepts', () => {
     const key = buildQueryKey('REDDIT', ['x'], [])
     const jobId = buildFetchJobId(key, 30, 1_700_000_000_000)
     expect(jobId).not.toContain(':')
-    expect(queryKeyFromJobId(jobId)).toBe(key)
+    expect(jobId.startsWith(key)).toBe(true)
   })
 
   it('normalizes terms', () => {

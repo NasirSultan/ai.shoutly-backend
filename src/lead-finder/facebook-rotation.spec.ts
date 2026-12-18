@@ -6,12 +6,12 @@ const profile = { facebookPhrases: phrases, keywords: ['old a', 'old b'] }
 const at = (iso: string) => new Date(iso).getTime()
 
 describe('Facebook phrase rotation', () => {
-  it('searches 4 at 9 AM IST and the rest at 9 PM IST', () => {
+  it('searches 4 in one run and the rest in the other run of the day', () => {
     const morning = phrasesForRun(profile, 4, at('2026-12-12T03:30:00Z'))
     const evening = phrasesForRun(profile, 4, at('2026-12-12T15:30:00Z'))
     expect([...morning, ...evening].sort()).toEqual([...phrases].sort())
-    expect(morning).toHaveLength(4)
-    expect(evening).toHaveLength(3)
+    // Which group comes first changes from day to day.
+    expect([morning.length, evening.length].sort()).toEqual([3, 4])
   })
 
   it('keeps the same phrases (and cache key) within one run window', () => {
@@ -24,6 +24,17 @@ describe('Facebook phrase rotation', () => {
   it('searches everything when there are few phrases, and falls back to keywords', () => {
     expect(phrasesForRun({ facebookPhrases: phrases.slice(0, 3), keywords: [] }, 4)).toHaveLength(3)
     expect(phrasesForRun({ facebookPhrases: [], keywords: ['a', 'b'] }, 4)).toEqual(['a', 'b'])
+  })
+})
+
+describe('phrase rotation when only morning runs are searched', () => {
+  it.each([2, 3, 4, 6])('still reaches every phrase with %i groups', (groups) => {
+    const many = Array.from({ length: groups * 3 }, (_, i) => `phrase ${i}`)
+    const seen = new Set<string>()
+    for (let day = 0; day < groups * 4; day++) {
+      phrasesForRun({ keywords: many }, 3, at('2026-12-12T03:30:00Z') + day * 86_400_000).forEach((p) => seen.add(p))
+    }
+    expect(seen.size).toBe(many.length)
   })
 })
 

@@ -9,6 +9,9 @@ jest.mock('./daily-search', () => ({
   readSearchTimes: async (_r: any, userId: string) => times[userId] ?? { auto: null, lastManual: null },
 }))
 
+let enabled = true
+jest.mock('./auto-search-schedule', () => ({ ...jest.requireActual('./auto-search-schedule'), autoSearchEnabled: () => enabled }))
+
 import { CronJob } from 'cron'
 import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE, LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
 
@@ -20,17 +23,20 @@ describe('automatic lead search', () => {
   let limits: any
   let redis: any
   let service: LeadFinderAutoSearchService
+  let failed: string[]
 
   beforeEach(() => {
     jest.clearAllMocks()
     jest.useFakeTimers()
     for (const k of Object.keys(recorded)) delete recorded[k]
     for (const k of Object.keys(times)) delete times[k]
-    delete process.env.LEAD_FINDER_AUTO_SEARCH
+    enabled = true
+    failed = []
     leadFinder = {
-      startScheduledFetch: jest.fn(async (p: any) => [`job-${p.id}`]),
-      fetchState: jest.fn(async () => 'completed'),
-      attachScheduledResults: jest.fn(async () => 3),
+      searchInSteps: jest.fn(async (_u: any, p: any, options: any) => {
+        await options.beforeStep(['REDDIT'])
+        return { leadsAdded: 3, failed: failed.includes(p.id) ? ['REDDIT'] : [] }
+      }),
     }
     profiles = { syncAutoProfile: jest.fn(async () => ({})) }
     limits = { apifyCallsLeft: jest.fn(async () => 30) }
@@ -55,19 +61,12 @@ describe('automatic lead search', () => {
     expect(recorded).toEqual({ u1: true, u2: true })
   })
 
-  it('records a failed search so "Get leads" turns on for that user only', async () => {
-    leadFinder.fetchState.mockImplementation(async (id: string) => (id === 'job-p-u1' ? 'failed' : 'completed'))
+  it('records a failed search for that user only', async () => {
+    failed = ['p-u1']
     const result = await run()
     expect(result?.failed).toBe(1)
     expect(recorded).toEqual({ u1: false, u2: true })
-    // Saved buyers are still added after a failure.
-    expect(leadFinder.attachScheduledResults).toHaveBeenCalledTimes(2)
-  })
-
-  it('counts a search that never finishes as failed', async () => {
-    leadFinder.fetchState.mockImplementation(async (id: string) => (id === 'job-p-u2' ? 'running' : 'completed'))
-    await run()
-    expect(recorded).toEqual({ u1: true, u2: false })
+    expect(result?.leadsAdded).toBe(6)
   })
 
   it('waits for the Apify hourly allowance before searching', async () => {
@@ -75,7 +74,7 @@ describe('automatic lead search', () => {
     limits.apifyCallsLeft.mockImplementation(async () => (++checks > 3 ? 30 : 0))
     await run()
     expect(checks).toBeGreaterThan(3)
-    expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+    expect(leadFinder.searchInSteps).toHaveBeenCalledTimes(2)
   })
 
   it('skips users with nothing to search', async () => {
@@ -87,7 +86,7 @@ describe('automatic lead search', () => {
   it('runs once when another server already started it', async () => {
     redis.getClient = () => ({ sendCommand: jest.fn(async () => null) })
     expect(await run()).toBeNull()
-    expect(leadFinder.startScheduledFetch).not.toHaveBeenCalled()
+    expect(leadFinder.searchInSteps).not.toHaveBeenCalled()
   })
 
   it('skips users already searched in this run window', async () => {
@@ -110,10 +109,10 @@ describe('automatic lead search', () => {
     const first = service.catchUp()
     await jest.runAllTimersAsync()
     await first
-    expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+    expect(leadFinder.searchInSteps).toHaveBeenCalledTimes(2)
     expect(store.has('lf:autosearch:done:2026-12-10T15:30:00.000Z')).toBe(true)
     await service.catchUp()
-    expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+    expect(leadFinder.searchInSteps).toHaveBeenCalledTimes(2)
   })
 
   it('leaves the first minutes to the scheduled run', async () => {
@@ -134,9 +133,18 @@ describe('automatic lead search', () => {
   })
 
   it('can be turned off', async () => {
-    process.env.LEAD_FINDER_AUTO_SEARCH = 'false'
+    enabled = false
     await service.scheduledRun()
+    jest.setSystemTime(new Date('2026-12-10T16:00:00Z'))
+    await service.catchUp()
+    times.u1 = { auto: { at: '2026-12-10T03:31:00Z', ok: true }, lastManual: null }
+    expect(await service.ensureCurrentRun({ id: 'u1' })).toBe(false)
     expect(db.user.findMany).not.toHaveBeenCalled()
+    expect(leadFinder.searchInSteps).not.toHaveBeenCalled()
+  })
+
+  it('is paused for now', () => {
+    expect(jest.requireActual('./auto-search-schedule').autoSearchEnabled()).toBe(false)
   })
 
   it('is scheduled at 9 AM and 9 PM India time', () => {

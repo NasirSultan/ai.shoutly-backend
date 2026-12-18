@@ -3,6 +3,14 @@
 export const AUTO_SEARCH_CRON = '0 9,21 * * *'
 export const AUTO_SEARCH_TIMEZONE = 'Asia/Kolkata'
 
+/**
+ * Paused: new leads come only when the user searches, so Apify is paid for
+ * only when someone wants leads. Set to false to bring the automatic search back.
+ */
+const AUTO_SEARCH_PAUSED = true
+
+export const autoSearchEnabled = () => !AUTO_SEARCH_PAUSED && process.env.LEAD_FINDER_AUTO_SEARCH !== 'false'
+
 const IST_OFFSET_MS = (5 * 60 + 30) * 60_000
 const RUN_HOURS_IST = [9, 21]
 const HOUR_MS = 3_600_000

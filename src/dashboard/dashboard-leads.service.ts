@@ -25,9 +25,8 @@ export function percent(part: number, whole: number): number | null {
 }
 
 /**
- * Button state for "Get leads". Leads update automatically at 9 AM / 9 PM IST;
- * the button is only for the first search or when an automatic one failed.
- * `searchesLeft` null = no limit (admin).
+ * Button state for "Get leads": new leads come when the user searches, at most
+ * twice a day, until the day's leads are found (see daily-search.ts).
  */
 export function buildSearchState(allowed: boolean, profileId: string | null, daily: DailySearchState) {
   const usedUp = daily.searchesLeftToday === 0
@@ -36,8 +35,8 @@ export function buildSearchState(allowed: boolean, profileId: string | null, dai
     lastSearchedAt: daily.lastSearchedAt,
     searchesLeftToday: daily.searchesLeftToday,
     canSearch: allowed && !!profileId && !usedUp,
-    // When new leads come in by themselves.
-    nextSearchAt: allowed ? daily.nextAutoSearchAt : null,
+    // When the user can search again; null = now.
+    nextSearchAt: allowed ? daily.nextSearchAt : null,
   }
 }
 
