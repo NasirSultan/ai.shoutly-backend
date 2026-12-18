@@ -59,7 +59,11 @@ export function phrasesForRun(
   if (perRun <= 0 || phrases.length <= perRun) return phrases
   const groups = Math.ceil(phrases.length / perRun)
   // Counts run windows (9 AM / 9 PM IST): the n-th window searches group n.
-  const turn = Math.floor(currentRunStart(now).getTime() / TWELVE_HOURS_MS) % groups
+  const run = Math.floor(currentRunStart(now).getTime() / TWELVE_HOURS_MS)
+  // A platform may be searched only in the morning runs (the evening one is
+  // skipped when the day's leads are found). With an even number of groups that
+  // would repeat the same ones, so the order moves on by one each round.
+  const turn = (groups % 2 === 0 ? run + Math.floor(run / groups) : run) % groups
   return phrases.slice(turn * perRun, turn * perRun + perRun)
 }
 

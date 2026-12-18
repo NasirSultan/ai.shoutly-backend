@@ -80,6 +80,13 @@ export function enabledPlatforms(): LeadPlatform[] {
   return enabled.length ? enabled : ALL_PLATFORMS
 }
 
+/**
+ * The order of an automatic search, cheapest first. A step runs only while the
+ * user still has places left today, so the paid platforms (Facebook costs the
+ * most) are searched only when the cheaper ones didn't find enough buyers.
+ */
+export const SEARCH_STEPS: LeadPlatform[][] = [['REDDIT', 'X'], ['LINKEDIN'], ['FACEBOOK']]
+
 export const leadFinderConfig = () => ({
   /** Same search again within this time (12 hours) reuses saved posts, no Apify call */
   freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 720),
@@ -100,8 +107,8 @@ export const leadFinderConfig = () => ({
   /** Posts from the extra local-subreddit run (location-aware search) */
   redditLocalLimit: Number(process.env.LEAD_FINDER_REDDIT_LOCAL_LIMIT ?? 50),
   facebookLimit: Number(process.env.LEAD_FINDER_FACEBOOK_LIMIT ?? 10),
-  /** Facebook phrases per search; the rest are searched in the next runs (rotation). Fixed in code, not set by env. */
-  facebookQueries: 4,
+  /** Facebook phrases per search, place-name ones included (each is a paid run); the rest are searched in the next runs (rotation). Fixed in code, not set by env. */
+  facebookQueries: 3,
   /** Posts per LinkedIn phrase (the actor's minimum is 10) */
   linkedinLimit: Number(process.env.LEAD_FINDER_LINKEDIN_LIMIT ?? 10),
   /** LinkedIn phrases per search, place-name ones included. LinkedIn costs the most per post. Fixed in code, not set by env. */

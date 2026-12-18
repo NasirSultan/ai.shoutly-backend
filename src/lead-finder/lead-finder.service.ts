@@ -464,24 +464,19 @@ export class LeadFinderService {
    *
    * `report.stats.heldBack`: buyers of `report.platform` not added because the
    * limit was reached (they come in a later run).
+   * `topUp` false: no weaker leads yet, more platforms are still to be searched.
    */
   private async attachPools(
     user: AuthUser,
     profile: SearchProfile,
     platforms: LeadPlatform[],
     report?: { platform: LeadPlatform; stats: { heldBack: number } },
+    topUp = true,
   ): Promise<number> {
     const userId = user.id
-    const { minScore, minRelevance, minLeads, fillMinRelevance, maxNewLeads } = leadFinderConfig()
+    const { minScore, minRelevance, minLeads, fillMinRelevance } = leadFinderConfig()
     const allDone = profile.platforms.every((p) => platforms.includes(p))
-    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
-    const max = user.isDemo
-      ? DEMO_MAX_LEADS
-      : user.role === 'SUPERADMIN' || unlimitedSearches()
-        ? Infinity
-        : maxNewLeads
-    // A demo's limit is for its whole life, not per day.
-    const since = user.isDemo ? new Date(0) : currentDayStart()
+    const { max, since } = this.leadLimit(user)
 
     const alreadyNew = await this.newSince(userId, since)
     let added = await this.attachTeamPicks(userId, profile, Math.max(max - alreadyNew.length, 0))
@@ -552,7 +547,7 @@ export class LeadFinderService {
     // Fewer than `minLeads` open leads: top up with the best buyers that
     // missed the score thresholds (shown as "lower match" in the list).
     const room = max - alreadyNew.length - added
-    if (!profile.strict && allDone && room > 0) {
+    if (topUp && !profile.strict && allDone && room > 0) {
       const open = await prisma.finderLead.count({ where: { AND: [visibleLeads(userId), { status: { not: 'DISMISSED' } }] } })
       if (open < minLeads) {
         const ownedNow = await this.ownedLeads(userId)
@@ -691,6 +686,21 @@ export class LeadFinderService {
     return posts.filter((p) => verdicts.get(p.id) === 'no').map((p) => p.id)
   }
 
+  /** The most new leads the user may get, and since when they are counted. */
+  private leadLimit(user: AuthUser): { max: number; since: Date } {
+    // A demo's limit is for its whole life, not per day.
+    if (user.isDemo) return { max: DEMO_MAX_LEADS, since: new Date(0) }
+    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
+    const unlimited = user.role === 'SUPERADMIN' || unlimitedSearches()
+    return { max: unlimited ? Infinity : leadFinderConfig().maxNewLeads, since: currentDayStart() }
+  }
+
+  /** New leads the user can still get today (admins: no limit). */
+  async leadsLeftToday(user: AuthUser): Promise<number> {
+    const { max, since } = this.leadLimit(user)
+    return max === Infinity ? max : Math.max(max - (await this.newSince(user.id, since)).length, 0)
+  }
+
   /**
    * Platform of each lead the user got since `since` (normally 9 AM IST).
    * Manual and automatic searches both count; possible spam
@@ -825,15 +835,19 @@ export class LeadFinderService {
 
   /**
    * Scheduled search (9 AM / 9 PM IST): starts a fresh fetch for each of the
-   * profile's platforms, unless one ran in the last `skipIfFetchedWithinMinutes`
+   * given platforms, unless one ran in the last `skipIfFetchedWithinMinutes`
    * (e.g. the user just searched). Returns the jobs to wait for. Doesn't use
    * the user's one manual search a day.
    */
-  async startScheduledFetch(profile: SearchProfile, skipIfFetchedWithinMinutes: number): Promise<string[]> {
+  async startScheduledFetch(
+    profile: SearchProfile,
+    skipIfFetchedWithinMinutes: number,
+    platforms: LeadPlatform[] = profile.platforms,
+  ): Promise<string[]> {
     const { freshMinutes } = leadFinderConfig()
     const recentSince = new Date(Date.now() - skipIfFetchedWithinMinutes * 60_000)
     const jobIds: string[] = []
-    for (const platform of profile.platforms) {
+    for (const platform of platforms) {
       const queryKey = this.queryKeyFor(profile, platform)
       const pool = await prisma.leadPool.findUnique({ where: { queryKey }, select: { fetchedAt: true } })
       if (pool && pool.fetchedAt > recentSince) continue
@@ -877,9 +891,12 @@ export class LeadFinderService {
     return state === 'completed' || state === 'failed' ? state : 'running'
   }
 
-  /** After a scheduled search: adds the new buyers to the user's leads, within the daily limit. */
-  async attachScheduledResults(user: AuthUser, profile: SearchProfile): Promise<number> {
-    return this.attachSavedPools(user, profile)
+  /**
+   * After each step of a scheduled search: adds the new buyers to the user's
+   * leads, within the daily limit. Weaker leads only top up after the last step.
+   */
+  async attachScheduledResults(user: AuthUser, profile: SearchProfile, lastStep = true): Promise<number> {
+    return this.attachPools(user, profile, profile.platforms, undefined, lastStep)
   }
 
   /** Turns whatever is saved for the profile's searches into the user's leads. */
@@ -908,9 +925,9 @@ export class LeadFinderService {
     const { facebookQueries, linkedinQueries, xQueries } = leadFinderConfig()
     switch (platform) {
       case 'FACEBOOK':
-        return phrasesForRun(profile, facebookQueries)
-      case 'LINKEDIN':
         // The place-name phrases take some of the places, so turns are of what is left.
+        return phrasesForRun(profile, Math.max(facebookQueries - localSearchPlan(profile).facebookQueries.length, 1))
+      case 'LINKEDIN':
         return phrasesForRun(profile, Math.max(linkedinQueries - localSearchPlan(profile).facebookQueries.length, 1))
       case 'X':
         return phrasesForRun(profile, xQueries)

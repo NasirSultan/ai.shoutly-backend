@@ -30,6 +30,7 @@ describe('automatic lead search', () => {
     leadFinder = {
       startScheduledFetch: jest.fn(async (p: any) => [`job-${p.id}`]),
       fetchState: jest.fn(async () => 'completed'),
+      leadsLeftToday: jest.fn(async () => 10),
       attachScheduledResults: jest.fn(async () => 3),
     }
     profiles = { syncAutoProfile: jest.fn(async () => ({})) }
@@ -76,6 +77,48 @@ describe('automatic lead search', () => {
     await run()
     expect(checks).toBeGreaterThan(3)
     expect(leadFinder.startScheduledFetch).toHaveBeenCalledTimes(2)
+  })
+
+  describe('cheapest platforms first', () => {
+    const searched = () => leadFinder.startScheduledFetch.mock.calls.map((c: any) => c[2])
+    beforeEach(() => {
+      db.user.findMany.mockResolvedValue([{ id: 'u1' }])
+      db.searchProfile.findMany.mockResolvedValue([{ ...profile('p1', 'u1'), platforms: ['REDDIT', 'FACEBOOK', 'LINKEDIN', 'X'] }])
+    })
+
+    it('goes on to LinkedIn, then Facebook, while places are left', async () => {
+      await run()
+      expect(searched()).toEqual([['REDDIT', 'X'], ['LINKEDIN'], ['FACEBOOK']])
+      // Weaker leads only top up after the last step.
+      expect(leadFinder.attachScheduledResults.mock.calls.map((c: any) => c[2])).toEqual([false, false, true])
+    })
+
+    it('does not search Facebook once the day is full', async () => {
+      leadFinder.leadsLeftToday.mockResolvedValueOnce(10).mockResolvedValueOnce(4).mockResolvedValueOnce(0)
+      await run()
+      expect(searched()).toEqual([['REDDIT', 'X'], ['LINKEDIN']])
+      expect(recorded).toEqual({ u1: true })
+    })
+
+    it('searches nothing when the day is already full', async () => {
+      leadFinder.leadsLeftToday.mockResolvedValue(0)
+      await run()
+      expect(searched()).toEqual([])
+      expect(recorded).toEqual({ u1: true })
+    })
+
+    it('still searches the next platforms after one fails', async () => {
+      leadFinder.startScheduledFetch.mockRejectedValueOnce(new Error('down'))
+      await run()
+      expect(searched()).toHaveLength(3)
+      expect(recorded).toEqual({ u1: false })
+    })
+
+    it('skips platforms the profile does not use', async () => {
+      db.searchProfile.findMany.mockResolvedValue([{ ...profile('p1', 'u1'), platforms: ['FACEBOOK'] }])
+      await run()
+      expect(searched()).toEqual([['FACEBOOK']])
+    })
   })
 
   it('skips users with nothing to search', async () => {

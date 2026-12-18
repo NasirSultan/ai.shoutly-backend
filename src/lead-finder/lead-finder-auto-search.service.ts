@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { LeadPlatform, Plan, SearchProfile } from '@prisma/client'
+import { LeadPlatform, Plan } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { MonitoringService } from '../monitoring/monitoring.service'
@@ -10,7 +10,7 @@ import { readSearchTimes, recordAutoRun } from './daily-search'
 import { LeadFinderUser, hasLeadFinderAccess } from './lead-finder-access'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderService } from './lead-finder.service'
-import { leadFinderConfig } from './lead-finder.types'
+import { SEARCH_STEPS, leadFinderConfig } from './lead-finder.types'
 
 export { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE }
 
@@ -47,7 +47,8 @@ export interface AutoRunSummary {
 /**
  * At 9 AM and 9 PM IST, finds leads for every user with Lead Finder access:
  * rebuilds their profile from their latest Website Analysis keywords and
- * location, searches every platform, and adds new buyers, up to 10 a day.
+ * location, and adds new buyers, up to 10 a day. Platforms are searched
+ * cheapest first (SEARCH_STEPS), stopping once the day's leads are found.
  * Each user's result is recorded: if it failed, "Get leads" turns on for them
  * (see daily-search.ts).
  * Off when LEAD_FINDER_AUTO_SEARCH=false, and with the other crons when
@@ -194,15 +195,25 @@ export class LeadFinderAutoSearchService {
     let ok = true
     let added = 0
     for (const profile of profiles) {
-      try {
-        await this.waitForApifyBudget(profile)
-        const jobIds = await this.leadFinder.startScheduledFetch(profile, SKIP_IF_FETCHED_WITHIN_MINUTES)
-        if (!(await this.waitFor(jobIds))) ok = false
-        // Even after a failure: buyers from earlier searches may still be waiting.
-        added += await this.leadFinder.attachScheduledResults(user, profile)
-      } catch (err) {
-        ok = false
-        this.logger.error(`Automatic search failed for profile ${profile.id}: ${(err as Error).message}`)
+      const steps = SEARCH_STEPS.map((step) => step.filter((p) => profile.platforms.includes(p))).filter((s) => s.length)
+      for (const [i, platforms] of steps.entries()) {
+        try {
+          if ((await this.leadFinder.leadsLeftToday(user)) <= 0) {
+            this.logger.log(`Automatic search: user ${user.id} has today's leads, skipped ${steps.slice(i).flat().join(', ')}`)
+            break
+          }
+          // Steps run one after another, so a user can take longer than the locks last.
+          await this.renewLock(this.userLockKey(user.id, slot))
+          if (!locked) await this.renewRunLock(slot)
+          await this.waitForApifyBudget(platforms)
+          const jobIds = await this.leadFinder.startScheduledFetch(profile, SKIP_IF_FETCHED_WITHIN_MINUTES, platforms)
+          if (!(await this.waitFor(jobIds))) ok = false
+          // Even after a failure: buyers from earlier searches may still be waiting.
+          added += await this.leadFinder.attachScheduledResults(user, profile, i === steps.length - 1)
+        } catch (err) {
+          ok = false
+          this.logger.error(`Automatic search (${platforms.join(', ')}) failed for profile ${profile.id}: ${(err as Error).message}`)
+        }
       }
     }
     await recordAutoRun(this.redis, user.id, ok)
@@ -229,7 +240,7 @@ export class LeadFinderAutoSearchService {
    * Waits until one more search fits, so a big run spreads over the hour
    * instead of failing.
    */
-  private async waitForApifyBudget(profile: SearchProfile) {
+  private async waitForApifyBudget(platforms: LeadPlatform[]) {
     const { facebookQueries } = leadFinderConfig()
     // Most calls one search can make: Reddit = main + local; Facebook = one per
     // query; LinkedIn and X = one run for all phrases.
@@ -237,7 +248,7 @@ export class LeadFinderAutoSearchService {
     const deadline = Date.now() + MAX_BUDGET_WAIT_MS
     for (;;) {
       let fits = true
-      for (const platform of profile.platforms) {
+      for (const platform of platforms) {
         if ((await this.limits.apifyCallsLeft(platform).catch(() => Infinity)) < (needed[platform] ?? 1)) fits = false
       }
       if (fits || Date.now() > deadline) return
@@ -250,9 +261,13 @@ export class LeadFinderAutoSearchService {
     return this.setOnce(`lf:autosearch:${slot.toISOString()}`, RUN_LOCK_SECONDS)
   }
 
-  private async renewRunLock(slot: Date) {
+  private renewRunLock(slot: Date) {
+    return this.renewLock(`lf:autosearch:${slot.toISOString()}`)
+  }
+
+  private async renewLock(key: string) {
     try {
-      await this.redis.getClient().sendCommand(['EXPIRE', `lf:autosearch:${slot.toISOString()}`, String(RUN_LOCK_SECONDS)])
+      await this.redis.getClient().sendCommand(['EXPIRE', key, String(RUN_LOCK_SECONDS)])
     } catch {
       // Fails open, like the lock itself.
     }
@@ -260,7 +275,11 @@ export class LeadFinderAutoSearchService {
 
   /** One search per user per slot, whether started by the run or by opening the page. */
   private async takeUserLock(userId: string, slot: Date): Promise<boolean> {
-    return this.setOnce(`lf:autosearch:user:${userId}:${slot.toISOString()}`, RUN_LOCK_SECONDS)
+    return this.setOnce(this.userLockKey(userId, slot), RUN_LOCK_SECONDS)
+  }
+
+  private userLockKey(userId: string, slot: Date) {
+    return `lf:autosearch:user:${userId}:${slot.toISOString()}`
   }
 
   private async markSlotDone(slot: Date) {
