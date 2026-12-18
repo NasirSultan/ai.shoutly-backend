@@ -2,16 +2,17 @@ import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from
 import { FinderLeadStatus, LeadLocationMatch, LeadPlatform, Prisma, SearchProfile } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
-import { readPendingSearch, recordDailySearch, setPendingSearch, takePendingSearch, unlimitedSearches } from './daily-search'
+import { recordDailySearch, searchBlockedMessage } from './daily-search'
 import { LeadClassifierService } from './lead-classifier.service'
 import { LeadFetchQueue } from './lead-fetch.queue'
-import { currentDayStart } from './auto-search-schedule'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
-import { leadFinderConfig } from './lead-finder.types'
+import { SEARCH_STEPS, leadFinderConfig } from './lead-finder.types'
+import { leadLimit, leadsLeftToday, newLeadsSince } from './lead-limit'
 import { LeadFinderUser, assertLeadFinderAccess } from './lead-finder-access'
-import { buildCachedJobId, buildFetchJobId, buildQueryKey, cachedReadyAt, phrasesForRun, normalizeTerms, queryKeyFromJobId } from './query-key'
+import { buildFetchJobId, buildQueryKey, normalizeTerms, phrasesForRun, savedBuyersKey } from './query-key'
+import { PlatformProgress, SearchProgress, parseSearchJobId, readProgress, saveProgress, searchJobId } from './search-progress'
 import { ListLeadsDto } from './dto/list-leads.dto'
-import { localSearchPlan, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
+import { localSearchPlan, matchLocation, matchesForFilter, readPlaceNames, recomputeLocationMatches } from './location'
 import { copyCounts } from './spam-groups'
 import { byMatch, personKey, shareLeads, uniqueByKey, uniqueByPerson, visibleLeads } from './lead-selection'
 import { UpdateLeadDto } from './dto/update-lead.dto'
@@ -19,14 +20,55 @@ import { readSearchState } from './search-state'
 import { LEADS_PAGE_SIZE, dropdownCounts, leadsPage, leadsPageSkip } from './pagination'
 import { dateRanges, selectedDateFilter, selectedDateRange } from './date-filter'
 import { cleanSearch, searchWhere } from './search'
-import { DEMO_MAX_LEADS, DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
+import { DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
 
 type AuthUser = LeadFinderUser
 
 /** Longer than the slowest expected fetch (Apify run + AI), so the lock can't expire mid-fetch. */
 const LOCK_TTL_SECONDS = 600
+// One "Get leads" search per user at a time. Renewed while it runs, so a search
+// that died with its server counts as failed within this time.
+const USER_SEARCH_LOCK_SECONDS = 120
+const USER_SEARCH_RENEW_MS = 30_000
+// The page stops polling after 10 minutes; this keeps three steps within that.
+const USER_STEP_WAIT_MS = 3 * 60_000
+const USER_STEP_POLL_MS = 3_000
+const SEARCH_FAILED_MESSAGE = 'Search failed. Please try again in a moment.'
+const SEARCH_RUNNING_MESSAGE = 'Your lead search is still running. Please wait for it to finish.'
+const userSearchLock = (userId: string) => `user_${userId}`
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 // Possible spam leads added per search (hidden view, outside the daily limit)
 const MAX_SPAM_LEADS_PER_SEARCH = 5
+
+export interface StepOptions {
+  /** Posts of the same search fetched this recently are used again, without Apify */
+  reuseMinutes: number
+  /** Longest wait for one step's fetches before they count as failed */
+  stepWaitMs: number
+  pollMs: number
+  beforeStep?: (platforms: LeadPlatform[]) => Promise<void>
+  /** After each step; `last` = the search ends here */
+  onStep?: (platforms: SearchProgress['platforms'], last: boolean) => Promise<void>
+}
+
+export interface StepsResult {
+  leadsAdded: number
+  /** Platforms whose fetch completed (or was recent enough to use again) */
+  completed: LeadPlatform[]
+  failed: LeadPlatform[]
+  /** At least one platform was really fetched */
+  fetched: boolean
+  /** The user has all the leads they can get today */
+  full: boolean
+}
+
+interface StartedFetch {
+  platform: LeadPlatform
+  /** null = nothing to wait for */
+  jobId: string | null
+  /** Facebook, when the user's one Facebook search of the day is used */
+  skip?: boolean
+}
 
 export interface PlatformFetchState {
   platform: LeadPlatform
@@ -47,158 +89,218 @@ export class LeadFinderService {
   ) {}
 
   /**
-   * POST /lead-finder/fetch: cache-first. For each platform on the profile:
-   * fresh cache -> attach leads now (no Apify, no AI); otherwise take the lock
-   * and enqueue a fetch, or, if someone else holds it, poll their job.
+   * POST /lead-finder/fetch: starts a search in the background and returns one
+   * job id per platform to poll (see searchInSteps for what it does).
    */
   async requestLeads(user: AuthUser, profileId: string) {
     // Each fetch costs Apify runs and AI calls, so it is checked here, not only in the UI.
     await assertLeadFinderAccess(user)
     const profile = await this.getOwnedProfile(user.id, profileId)
-    // An earlier search that finished after the page was closed still counts.
-    const settled = await this.settlePendingSearch(user)
+
+    // Clicked again while searching (or in another tab): show the running search.
+    const running = await this.runningSearch(user.id)
+    if (running) {
+      if (running.profileId === profile.id) return this.fetchResponse(profile, running)
+      throw new HttpException(SEARCH_RUNNING_MESSAGE, HttpStatus.TOO_MANY_REQUESTS)
+    }
+
     const daily = await readSearchState(this.redis, user)
     if (daily.searchesLeftToday === 0) {
-      // The page may have been closed before the search was shown: save its leads now.
-      if (settled) await this.attachSavedPools(user, profile)
-      if (user.isDemo) throw new HttpException(DEMO_SEARCH_USED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS)
-      throw new HttpException(
-        'Your leads update automatically at 9 AM and 9 PM (IST). New leads will appear here after the next update.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      )
+      throw new HttpException(user.isDemo ? DEMO_SEARCH_USED_MESSAGE : searchBlockedMessage(daily), HttpStatus.TOO_MANY_REQUESTS)
     }
-    if (user.isDemo) await this.assertNoOtherDemoSearch(user.id, profile)
     await this.limits.takeUserFetch(user.id)
+    const lock = await this.limits.acquireFetchLock(userSearchLock(user.id), USER_SEARCH_LOCK_SECONDS)
+    if (!lock) throw new HttpException(SEARCH_RUNNING_MESSAGE, HttpStatus.TOO_MANY_REQUESTS)
 
-    const { freshMinutes } = leadFinderConfig()
-    const freshSince = new Date(Date.now() - freshMinutes * 60_000)
-    const platforms: PlatformFetchState[] = []
-
-    for (const platform of profile.platforms) {
-      const queryKey = this.queryKeyFor(profile, platform)
-      const pool = await prisma.leadPool.findUnique({ where: { queryKey } })
-      const lastFetchedAt = pool?.fetchedAt.toISOString() ?? null
-
-      if (pool && pool.fetchedAt > freshSince) {
-        platforms.push({ platform, status: 'ready', jobId: null, lastFetchedAt })
-        continue
-      }
-
-      const token = await this.limits.acquireFetchLock(queryKey, LOCK_TTL_SECONDS)
-      if (token) {
-        const jobId = buildFetchJobId(queryKey, freshMinutes)
-        await this.limits.setLockedJob(queryKey, jobId, LOCK_TTL_SECONDS)
-        try {
-          await this.queue.add(
-            {
-              queryKey,
-              platform,
-              keywords: this.searchTermsFor(profile, platform),
-              subreddits: platform === 'REDDIT' ? profile.subreddits : [],
-              topicKeywords: profile.topicKeywords,
-              ...this.localJobData(profile, platform),
-              lockToken: token,
-            },
-            jobId,
-          )
-        } catch (err) {
-          await this.limits.releaseFetchLock(queryKey, token)
-          throw err
-        }
-        platforms.push({ platform, status: 'pending', jobId, lastFetchedAt })
-      } else {
-        // Another request is already fetching this exact query: wait on its job.
-        const jobId = (await this.limits.getLockedJob(queryKey)) ?? buildFetchJobId(queryKey, freshMinutes)
-        platforms.push({ platform, status: 'pending', jobId, lastFetchedAt })
-      }
-    }
-
-    // Everything is saved already: show it after a short wait, polled like a
-    // real fetch. With a real fetch running too, saved leads are attached now.
-    const { cachedWaitMinSeconds: minWait, cachedWaitMaxSeconds: maxWait } = leadFinderConfig()
-    const allCached = platforms.length > 0 && platforms.every((p) => p.status === 'ready')
-    const waitMs = Math.round((minWait + Math.random() * Math.max(maxWait - minWait, 0)) * 1000)
-    if (allCached && waitMs > 0) {
-      const readyAt = Date.now() + waitMs
-      for (const p of platforms) {
-        p.status = 'pending'
-        p.jobId = buildCachedJobId(this.queryKeyFor(profile, p.platform), readyAt)
-      }
-    } else {
-      const saved = platforms.filter((p) => p.status === 'ready').map((p) => p.platform)
-      if (saved.length) await this.attachPools(user, profile, saved)
-    }
-
-    const ready = platforms.every((p) => p.status === 'ready')
-    // Fresh cached results are a successful search too. A pending one counts
-    // when its job completes (getFetchStatus); a failed one never counts.
-    const searchedAt = ready ? await this.recordSearch(user) : null
-    if (!ready) {
-      const jobIds = platforms.flatMap((p) => (p.status === 'pending' && p.jobId ? [p.jobId] : []))
-      await setPendingSearch(this.redis, user.id, jobIds)
-    }
-    return {
+    const progress: SearchProgress = {
+      startedAt: Date.now(),
       profileId: profile.id,
-      status: ready ? 'ready' : 'pending',
-      platforms,
-      searchedAt,
+      platforms: Object.fromEntries(profile.platforms.map((p) => [p, { state: 'running', leadsAdded: 0 }])),
+      finished: false,
+      searchedAt: null,
+    }
+    try {
+      await saveProgress(this.redis, user.id, progress)
+    } catch (err) {
+      await this.limits.releaseFetchLock(userSearchLock(user.id), lock)
+      throw err
+    }
+    void this.runUserSearch(user, profile, progress, lock)
+    return this.fetchResponse(profile, progress)
+  }
+
+  private fetchResponse(profile: SearchProfile, progress: SearchProgress) {
+    const platforms: PlatformFetchState[] = profile.platforms.map((platform) => ({
+      platform,
+      status: 'pending',
+      jobId: searchJobId(platform, progress.startedAt),
+      lastFetchedAt: null,
+    }))
+    return { profileId: profile.id, status: 'pending' as const, platforms, searchedAt: progress.searchedAt }
+  }
+
+  /** Runs one "Get leads" search to its end, whether or not the page is still open. Never throws. */
+  private async runUserSearch(user: AuthUser, profile: SearchProfile, progress: SearchProgress, lock: string): Promise<void> {
+    const lockKey = userSearchLock(user.id)
+    const renew = setInterval(() => {
+      this.limits.extendFetchLock(lockKey, USER_SEARCH_LOCK_SECONDS).catch(() => undefined)
+    }, USER_SEARCH_RENEW_MS)
+    try {
+      const result = await this.searchInSteps(user, profile, {
+        reuseMinutes: leadFinderConfig().reuseMinutes,
+        stepWaitMs: USER_STEP_WAIT_MS,
+        pollMs: USER_STEP_POLL_MS,
+        onStep: async (platforms, last) => {
+          Object.assign(progress.platforms, platforms)
+          // The last step is saved below, together with "this search is counted".
+          if (!last) await saveProgress(this.redis, user.id, progress)
+        },
+      })
+      if (!result.fetched && !result.failed.length) {
+        // Everything came from saved posts: takes as long as a short real search.
+        const { cachedWaitMinSeconds: min, cachedWaitMaxSeconds: max } = leadFinderConfig()
+        const readyAt = progress.startedAt + (min + Math.random() * Math.max(max - min, 0)) * 1000
+        await sleep(Math.max(readyAt - Date.now(), 0))
+      }
+      // A search where every platform failed doesn't count, so the user can try again.
+      if (result.full || result.completed.length || !result.failed.length) progress.searchedAt = await this.recordSearch(user)
+      this.logger.log(
+        `Search for user ${user.id}: ${result.leadsAdded} new leads, searched ${result.completed.join(', ') || 'saved buyers only'}` +
+          (result.failed.length ? `, failed ${result.failed.join(', ')}` : ''),
+      )
+    } catch (err) {
+      this.logger.error(`Search for user ${user.id} failed: ${(err as Error).message}`)
+    } finally {
+      clearInterval(renew)
+      for (const p of Object.values(progress.platforms)) if (p.state === 'running') p.state = 'failed'
+      progress.finished = true
+      await saveProgress(this.redis, user.id, progress).catch((err) =>
+        this.logger.error(`Could not save the search of user ${user.id}: ${(err as Error).message}`),
+      )
+      await this.limits.releaseFetchLock(lockKey, lock).catch(() => undefined)
     }
   }
 
-  /** GET /lead-finder/fetch/:jobId?profileId=: poll a cache-miss fetch; attach leads when it finishes. */
+  /** The user's search that is going on now, or null. */
+  private async runningSearch(userId: string): Promise<SearchProgress | null> {
+    const progress = await readProgress(this.redis, userId)
+    if (!progress || progress.finished) return null
+    // No lock: the server it ran on stopped.
+    return (await this.limits.isFetchLocked(userSearchLock(userId))) ? progress : null
+  }
+
+  /** Whether a search is going on for this user (the admin's demo list). */
+  async isSearching(userId: string): Promise<boolean> {
+    return !!(await this.runningSearch(userId))
+  }
+
+  /**
+   * One search for one profile, cheapest first, stopping as soon as the user has
+   * their leads for the day:
+   *  1. buyers any user's search already found (no Apify),
+   *  2. then each group of SEARCH_STEPS; Facebook at most once a day per user.
+   * What Apify finds is saved for every later search, of any user.
+   */
+  async searchInSteps(user: AuthUser, profile: SearchProfile, options: StepOptions): Promise<StepsResult> {
+    const result: StepsResult = { leadsAdded: 0, completed: [], failed: [], fetched: false, full: false }
+    const checkFull = async () => (result.full = (await leadsLeftToday(user)) <= 0)
+    const steps = SEARCH_STEPS.map((step) => step.filter((p) => profile.platforms.includes(p))).filter((s) => s.length)
+    const report = async (states: Map<LeadPlatform, PlatformProgress['state']>, leadsAdded: number, last: boolean) => {
+      const parts = [...states].map(([platform, state], i) => [platform, { state, leadsAdded: i === 0 ? leadsAdded : 0 }])
+      await options.onStep?.(Object.fromEntries(parts), last)
+    }
+
+    // Leads not reported to the page yet
+    let unreported = 0
+    if (!(await checkFull())) {
+      try {
+        unreported = await this.attachSavedBuyers(user, profile)
+        result.leadsAdded += unreported
+      } catch (err) {
+        this.logger.error(`Saved buyers for profile ${profile.id} failed: ${(err as Error).message}`)
+      }
+      await checkFull()
+    }
+    if (result.full) {
+      await report(new Map(steps.flat().map((p) => [p, 'skipped'])), unreported, true)
+      return result
+    }
+
+    for (const [i, platforms] of steps.entries()) {
+      const states = new Map<LeadPlatform, PlatformProgress['state']>()
+      let added = 0
+      try {
+        await options.beforeStep?.(platforms)
+        const fetches = await this.startFetches(user, profile, platforms, options.reuseMinutes)
+        if (fetches.some((f) => f.jobId)) result.fetched = true
+        await Promise.all(
+          fetches.map(async ({ platform, jobId, skip }) => {
+            const ok = !jobId || (await this.waitForFetch(jobId, options))
+            states.set(platform, skip ? 'skipped' : ok ? 'completed' : 'failed')
+          }),
+        )
+        // Even after a failure: an earlier search may have left buyers.
+        added = await this.attachPools(user, profile)
+      } catch (err) {
+        this.logger.error(`Search (${platforms.join(', ')}) failed for profile ${profile.id}: ${(err as Error).message}`)
+        for (const p of platforms) if (!states.has(p)) states.set(p, 'failed')
+      }
+      const last = (await checkFull()) || i === steps.length - 1
+      // Still few open leads after everything: weaker ones fill in.
+      if (last && !result.full) added += await this.attachTopUp(user, profile)
+      result.leadsAdded += added
+      for (const [p, state] of states) {
+        if (state === 'completed') result.completed.push(p)
+        if (state === 'failed') result.failed.push(p)
+      }
+      if (last) for (const p of steps.slice(i + 1).flat()) states.set(p, 'skipped')
+      await report(states, unreported + added, last)
+      unreported = 0
+      if (last) break
+    }
+    return result
+  }
+
+  /** True when the fetch completed; false when it failed or took too long. */
+  private async waitForFetch(jobId: string, { stepWaitMs, pollMs }: StepOptions): Promise<boolean> {
+    const deadline = Date.now() + stepWaitMs
+    for (;;) {
+      const state = await this.fetchState(jobId).catch(() => 'running' as const)
+      if (state !== 'running') return state === 'completed'
+      if (Date.now() >= deadline) return false
+      await sleep(pollMs)
+    }
+  }
+
+  /** GET /lead-finder/fetch/:jobId?profileId=: how one platform of the user's search is doing. */
   async getFetchStatus(user: AuthUser, jobId: string, profileId: string) {
     const profile = await this.getOwnedProfile(user.id, profileId)
-    const queryKey = queryKeyFromJobId(jobId)
-    const platform = profile.platforms.find((p) => this.queryKeyFor(profile, p) === queryKey)
-    if (!platform) throw new NotFoundException('This fetch does not belong to the profile')
-
-    const readyAt = cachedReadyAt(jobId)
-    if (readyAt !== null && Date.now() < readyAt) return { jobId, platform, state: 'running' as const }
-
-    // A saved-posts search has no queue job: it continues as 'missing' and reads the pool.
-    const job = readyAt === null ? await this.queue.getJob(jobId) : undefined
-    const state = job ? await job.getState() : 'missing'
-
-    if (state === 'completed' || state === 'missing') {
-      const pool = await prisma.leadPool.findUnique({ where: { queryKey } })
-      if (pool) {
-        const stats = { heldBack: 0 }
-        const added = await this.attachPools(user, profile, await this.settledPlatforms(user.id, profile, platform), {
-          platform,
-          stats,
-        })
-        return {
-          jobId,
-          platform,
-          state: 'completed' as const,
-          result: job?.returnvalue ?? null,
-          leadsAdded: added,
-          // Buyers found but held for a later run by the limit.
-          leadsHeldBack: stats.heldBack,
-          lastFetchedAt: pool.fetchedAt.toISOString(),
-          // The search succeeded: today's search is now used.
-          searchedAt: await this.recordSearch(user),
-        }
-      }
-      if (state === 'missing') return { jobId, platform, state: 'failed' as const, error: 'Search failed. Please try again in a moment.' }
+    const job = parseSearchJobId(jobId)
+    if (!job || !profile.platforms.includes(job.platform)) {
+      throw new NotFoundException('This fetch does not belong to the profile')
     }
-
-    if (state === 'failed') {
-      // The platform or the AI failed: show the most recent saved results,
-      // marked "may be outdated" in the UI.
-      // Its free places also go to the other platforms once they are done.
-      await this.attachPools(user, profile, await this.settledPlatforms(user.id, profile, platform))
-      return {
-        jobId,
-        platform,
-        state: 'failed' as const,
-        // The real reason is in the worker's log; users get a plain message.
-        error: 'Search failed. Please try again in a moment.',
-        outdated: true,
-      }
+    const { platform, startedAt } = job
+    // Read before the progress: a search that ends in between is then seen as finished, not as stopped.
+    const searching = await this.limits.isFetchLocked(userSearchLock(user.id))
+    const progress = await readProgress(this.redis, user.id)
+    const own = progress?.startedAt === startedAt && progress.profileId === profile.id ? progress : null
+    const part = own?.platforms[platform]
+    if (part?.state === 'running' && searching) return { jobId, platform, state: 'running' as const }
+    if (!own || !part || part.state === 'failed' || part.state === 'running') {
+      // The real reason is in the server's log; users get a plain message.
+      return { jobId, platform, state: 'failed' as const, error: SEARCH_FAILED_MESSAGE, outdated: true }
     }
-
-    return { jobId, platform, state: 'running' as const }
+    return {
+      jobId,
+      platform,
+      state: 'completed' as const,
+      // Not searched: the day's leads were found without it, or Facebook was already searched today.
+      skipped: part.state === 'skipped',
+      leadsAdded: part.leadsAdded,
+      lastFetchedAt: new Date(startedAt).toISOString(),
+      // Set once the whole search is over and counted.
+      searchedAt: own.searchedAt ?? undefined,
+    }
   }
 
   async listLeads(user: AuthUser, q: ListLeadsDto) {
@@ -385,122 +487,21 @@ export class LeadFinderService {
     return recordDailySearch(this.redis, user.id, at)
   }
 
-  /** A demo's one search can't be started for several profiles at the same time. */
-  private async assertNoOtherDemoSearch(userId: string, profile: SearchProfile) {
-    const pending = await readPendingSearch(this.redis, userId)
-    if (!pending) return
-    const own = new Set(profile.platforms.map((p) => this.queryKeyFor(profile, p)))
-    if (pending.jobIds.some((id) => !own.has(queryKeyFromJobId(id)))) {
-      throw new HttpException('Your lead search is still running. Please wait for it to finish.', HttpStatus.TOO_MANY_REQUESTS)
-    }
-  }
-
   /**
-   * For the admin's demo list: if a demo user closed the page during their
-   * search and all of it is over now, counts it and saves its leads.
-   * Returns 'running' while a search is still going.
-   */
-  async settleDemoSearch(user: AuthUser): Promise<'running' | 'idle'> {
-    const pending = await readPendingSearch(this.redis, user.id)
-    if (!pending) return 'idle'
-    for (const jobId of pending.jobIds) {
-      const readyAt = cachedReadyAt(jobId)
-      const running = readyAt !== null ? Date.now() < readyAt : (await this.fetchState(jobId)) === 'running'
-      if (running) return 'running'
-    }
-    if (!(await this.settlePendingSearch(user))) return 'idle'
-    const searched = new Set(pending.jobIds.map(queryKeyFromJobId))
-    const profiles = await prisma.searchProfile.findMany({ where: { userId: user.id } })
-    const profile = profiles.find((p) => p.platforms.some((platform) => searched.has(this.queryKeyFor(p, platform))))
-    if (profile) await this.attachSavedPools(user, profile)
-    return 'idle'
-  }
-
-  /** Two polls finishing together could each add leads: keeps a demo's first ones. Returns how many were removed. */
-  private async trimDemoLeads(userId: string): Promise<number> {
-    const extra = await prisma.finderLead.findMany({
-      where: { userId },
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      skip: DEMO_MAX_LEADS,
-      select: { id: true },
-    })
-    if (!extra.length) return 0
-    const { count } = await prisma.finderLead.deleteMany({ where: { id: { in: extra.map((l) => l.id) } } })
-    return count
-  }
-
-  /**
-   * The profile's platforms whose search is over: the given one, plus the
-   * others unless their part of the user's current search is still running.
-   */
-  private async settledPlatforms(userId: string, profile: SearchProfile, done: LeadPlatform): Promise<LeadPlatform[]> {
-    const pending = await readPendingSearch(this.redis, userId)
-    const settled: LeadPlatform[] = []
-    for (const platform of profile.platforms) {
-      if (platform !== done) {
-        const queryKey = this.queryKeyFor(profile, platform)
-        const jobId = pending?.jobIds.find((id) => queryKeyFromJobId(id) === queryKey)
-        if (jobId) {
-          const readyAt = cachedReadyAt(jobId)
-          const running = readyAt !== null ? Date.now() < readyAt : (await this.fetchState(jobId)) === 'running'
-          if (running) continue
-        }
-      }
-      settled.push(platform)
-    }
-    return settled
-  }
-
-  /**
-   * Turns the saved posts of the given platforms into this user's leads: only
-   * people directly asking to buy or hire (never advice posts), one lead per
-   * person, minus the profile's exclusion words. Existing leads are never
-   * reset (status stays Replied/Dismissed).
+   * Turns what this profile's searches found into the user's leads: only people
+   * directly asking to buy or hire (never advice posts), one lead per person,
+   * minus the profile's exclusion words. Existing leads are never reset (status
+   * stays Replied/Dismissed).
    *
-   * Up to `maxNewLeads` a day (9 AM to 9 AM IST, both runs), shared equally
-   * between the platforms so one can't use up the others' places. Places a
-   * platform can't fill go to the others, once `platforms` has all of them.
-   * Places still free then go to matching buyers other searches found.
-   *
-   * `report.stats.heldBack`: buyers of `report.platform` not added because the
-   * limit was reached (they come in a later run).
-   * `topUp` false: no weaker leads yet, more platforms are still to be searched.
+   * Up to `maxNewLeads` a day (9 AM to 9 AM IST), shared between the platforms;
+   * places one can't fill go to the others.
    */
-  private async attachPools(
-    user: AuthUser,
-    profile: SearchProfile,
-    platforms: LeadPlatform[],
-    report?: { platform: LeadPlatform; stats: { heldBack: number } },
-    topUp = true,
-  ): Promise<number> {
+  private async attachPools(user: AuthUser, profile: SearchProfile): Promise<number> {
     const userId = user.id
-    const { minScore, minRelevance, minLeads, fillMinRelevance } = leadFinderConfig()
-    const allDone = profile.platforms.every((p) => platforms.includes(p))
-    const { max, since } = this.leadLimit(user)
-
-    const alreadyNew = await this.newSince(userId, since)
-    let added = await this.attachTeamPicks(userId, profile, Math.max(max - alreadyNew.length, 0))
-    const used = added ? await this.newSince(userId, since) : alreadyNew
-
-    const exclusions = normalizeTerms(profile.exclusions)
-    const notExcluded = (p: { title: string | null; body: string }) =>
-      !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions)
-    const searches = platforms.map((platform) => {
-      const queryKey = this.queryKeyFor(profile, platform)
-      return {
-        platform,
-        queryKey,
-        select: rankedPostSelect(queryKey),
-        leadPosts: {
-          poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
-          directRequest: true,
-          // Strict: a direct request counts even without buying details.
-          ...(profile.strict
-            ? { classification: { not: 'TANGENTIAL_MENTION' as const } }
-            : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
-        } satisfies Prisma.SocialRawPostWhereInput,
-      }
-    })
+    const { max, since } = leadLimit(user)
+    const used = await newLeadsSince(userId, since)
+    const notExcluded = exclusionFilter(profile)
+    const searches = this.ownSearches(profile)
 
     const owned = await this.ownedLeads(userId)
     const known: SelectedPost[] = []
@@ -518,59 +519,10 @@ export class LeadFinderService {
         used,
         max,
         profile.platforms.length,
-        allDone,
+        true,
       ),
     )
-    if (report) {
-      const chosen = new Set(best.map((p) => p.id))
-      const own = fresh.find((f) => f.platform === report.platform)
-      report.stats.heldBack = (own?.posts ?? []).filter((p) => !chosen.has(p.id)).length
-    }
-    added += await this.createLeads(userId, profile.id, [...known, ...best])
-
-    const savedRoom = max - alreadyNew.length - added
-    if (allDone && savedRoom > 0) {
-      const ownedNow = await this.ownedLeads(userId)
-      const matches: SelectedPost[] = []
-      for (const { platform, queryKey, select, leadPosts } of searches) {
-        if (!(await this.linkSavedBuyers(profile, platform, queryKey, ownedNow, notExcluded))) continue
-        const posts = await prisma.socialRawPost.findMany({ where: { ...leadPosts, spamReason: null }, select })
-        matches.push(...posts.filter(notExcluded))
-      }
-      const ranked = newPeople(matches, ownedNow)
-      const picked = await this.pickChecked(profile, (rejected) =>
-        ranked.filter((p) => !rejected.has(p.id)).slice(0, savedRoom),
-      )
-      added += await this.createLeads(userId, profile.id, picked)
-    }
-
-    // Fewer than `minLeads` open leads: top up with the best buyers that
-    // missed the score thresholds (shown as "lower match" in the list).
-    const room = max - alreadyNew.length - added
-    if (topUp && !profile.strict && allDone && room > 0) {
-      const open = await prisma.finderLead.count({ where: { AND: [visibleLeads(userId), { status: { not: 'DISMISSED' } }] } })
-      if (open < minLeads) {
-        const ownedNow = await this.ownedLeads(userId)
-        const candidates: SelectedPost[] = []
-        for (const { queryKey, select } of searches) {
-          const posts = await prisma.socialRawPost.findMany({
-            where: {
-              poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
-              classification: 'GENUINE_LEAD',
-              directRequest: true,
-              spamReason: null,
-            },
-            select,
-          })
-          candidates.push(...posts.filter(notExcluded))
-        }
-        const ranked = newPeople(candidates, ownedNow)
-        const fill = await this.pickChecked(profile, (rejected) =>
-          ranked.filter((p) => !rejected.has(p.id)).slice(0, Math.min(minLeads - open, room)),
-        )
-        added += await this.createLeads(userId, profile.id, fill)
-      }
-    }
+    const added = await this.createLeads(userId, profile.id, [...known, ...best])
 
     // Possible spam that would otherwise be a lead goes to the hidden
     // "possible spam" view, outside the daily limit and the "N new" count.
@@ -578,61 +530,135 @@ export class LeadFinderService {
     for (const { select, leadPosts } of user.isDemo ? [] : searches) {
       spamAdded += await this.attachPossibleSpam(userId, profile.id, leadPosts, select, notExcluded)
     }
-
-    if (user.isDemo) added = Math.max(added - (await this.trimDemoLeads(userId)), 0)
-
-    // New leads start as UNKNOWN; place them against the business location
-    // (no location set: UNKNOWN is already right).
-    if (added + spamAdded > 0 && readPlaceNames(profile.placeNames)) {
-      await recomputeLocationMatches(userId, profile.placeNames)
-    }
+    await placeNewLeads(userId, profile, added + spamAdded)
     return added
   }
 
   /**
-   * Buyers already saved by other searches (other users, older keywords) that
-   * this search didn't find: the AI scores how well each fits this profile, and
-   * the score is kept on this search's pool, so a post is scored once per search.
-   * Recent posts only. Returns how many posts were scored; no Apify call.
+   * First step of a search, without Apify: our team's picks for the user, then
+   * buyers found in the last `staleDays` by any user's search that fit this
+   * business and aren't in the account yet.
    */
-  private async linkSavedBuyers(
-    profile: SearchProfile,
-    platform: LeadPlatform,
-    queryKey: string,
-    owned: OwnedLeads,
-    notExcluded: (p: { title: string | null; body: string }) => boolean,
-  ): Promise<number> {
-    const topic = profile.topicKeywords.length ? profile.topicKeywords : profile.keywords
-    // No pool yet (its first search failed): nothing to keep the scores on.
-    if (!topic.length || !(await prisma.leadPool.findUnique({ where: { queryKey }, select: { queryKey: true } }))) return 0
+  private async attachSavedBuyers(user: AuthUser, profile: SearchProfile): Promise<number> {
+    const { minScore, minRelevance } = leadFinderConfig()
+    let room = await leadsLeftToday(user)
+    let added = await this.attachTeamPicks(user.id, profile, room)
+    room -= added
+    const topic = topicOf(profile)
+    if (room > 0 && topic.length) {
+      const fits = savedBuyerFilter(profile)
+      const owned = await this.ownedLeads(user.id)
+      const found = await Promise.all(
+        profile.platforms.map(async (platform) => {
+          const key = savedBuyersKey(platform, topic)
+          await this.scoreSavedBuyers(topic, platform, key, owned, fits)
+          const posts = await prisma.socialRawPost.findMany({
+            where: { ...savedBuyers(key, minRelevance), intentScore: { gte: minScore } },
+            select: savedPostSelect(key),
+          })
+          return posts.filter(fits)
+        }),
+      )
+      const ranked = newPeople(found.flat(), owned)
+      const picked = await this.pickChecked(profile, (rejected) => ranked.filter((p) => !rejected.has(p.id)).slice(0, room))
+      added += await this.createLeads(user.id, profile.id, picked)
+    }
+    await placeNewLeads(user.id, profile, added)
+    return added
+  }
 
-    const { minScore, staleDays, savedLeadsChecked } = leadFinderConfig()
-    const posts = await prisma.socialRawPost.findMany({
-      where: {
+  /**
+   * Last resort, when the search is over: fewer than `minLeads` open leads are
+   * topped up with the best buyers that missed the score thresholds (shown as
+   * "lower match" in the list).
+   */
+  private async attachTopUp(user: AuthUser, profile: SearchProfile): Promise<number> {
+    if (profile.strict) return 0
+    const { minLeads, fillMinRelevance } = leadFinderConfig()
+    const room = await leadsLeftToday(user)
+    const open = await prisma.finderLead.count({ where: { AND: [visibleLeads(user.id), { status: { not: 'DISMISSED' } }] } })
+    const places = Math.min(minLeads - open, room)
+    if (places <= 0) return 0
+
+    const notExcluded = exclusionFilter(profile)
+    const fits = savedBuyerFilter(profile)
+    const candidates: SelectedPost[] = []
+    for (const { platform, queryKey, select } of this.ownSearches(profile)) {
+      const own = await prisma.socialRawPost.findMany({
+        where: {
+          poolLinks: { some: { queryKey, relevance: { gte: fillMinRelevance } } },
+          classification: 'GENUINE_LEAD',
+          directRequest: true,
+          spamReason: null,
+        },
+        select,
+      })
+      const key = savedBuyersKey(platform, topicOf(profile))
+      const saved = await prisma.socialRawPost.findMany({ where: savedBuyers(key, fillMinRelevance), select: savedPostSelect(key) })
+      candidates.push(...own.filter(notExcluded), ...saved.filter(fits))
+    }
+    const ranked = newPeople(candidates, await this.ownedLeads(user.id))
+    const fill = await this.pickChecked(profile, (rejected) => ranked.filter((p) => !rejected.has(p.id)).slice(0, places))
+    const added = await this.createLeads(user.id, profile.id, fill)
+    await placeNewLeads(user.id, profile, added)
+    return added
+  }
+
+  /** The profile's own search on each platform, and which of its posts are leads. */
+  private ownSearches(profile: SearchProfile) {
+    const { minScore, minRelevance } = leadFinderConfig()
+    return profile.platforms.map((platform) => {
+      const queryKey = this.queryKeyFor(profile, platform)
+      return {
         platform,
-        classification: 'GENUINE_LEAD',
-        directRequest: true,
-        intentScore: { gte: minScore },
-        spamReason: null,
-        postedAt: { gte: new Date(Date.now() - staleDays * 24 * 60 * 60_000) },
-        poolLinks: { none: { queryKey } },
-      },
-      select: { ...rankedPostSelect(queryKey), source: true },
+        queryKey,
+        select: rankedPostSelect(queryKey),
+        leadPosts: {
+          poolLinks: { some: { queryKey, relevance: { gte: minRelevance } } },
+          directRequest: true,
+          // Strict: a direct request counts even without buying details.
+          ...(profile.strict
+            ? { classification: { not: 'TANGENTIAL_MENTION' as const } }
+            : { classification: 'GENUINE_LEAD' as const, intentScore: { gte: minScore } }),
+        } satisfies Prisma.SocialRawPostWhereInput,
+      }
+    })
+  }
+
+  /**
+   * Buyers saved by any search that weren't scored for this kind of business
+   * yet: the AI scores how well each fits, and the score is kept, so a post is
+   * scored once. Recent posts only; no Apify call.
+   */
+  private async scoreSavedBuyers(
+    topic: string[],
+    platform: LeadPlatform,
+    key: string,
+    owned: OwnedLeads,
+    fits: (p: SavedPost) => boolean,
+  ): Promise<void> {
+    const { minScore, savedLeadsChecked } = leadFinderConfig()
+    const posts = await prisma.socialRawPost.findMany({
+      where: { ...recentBuyers(), platform, intentScore: { gte: minScore }, poolLinks: { none: { queryKey: key } } },
+      select: savedPostSelect(key),
       orderBy: { postedAt: 'desc' },
       take: savedLeadsChecked,
     })
-    const candidates = posts.filter(
-      (p) => notExcluded(p) && !owned.keys.has(p.dedupeKey) && !owned.people.has(personKey(p) ?? ''),
-    )
-    if (!candidates.length) return 0
+    const candidates = posts.filter((p) => fits(p) && !owned.keys.has(p.dedupeKey) && !owned.people.has(personKey(p) ?? ''))
+    if (!candidates.length) return
 
     const scores = await this.classifier.scoreRelevance(candidates, topic)
-    if (!scores.size) return 0
+    if (!scores.size) return
+    const now = new Date()
+    await prisma.leadPool.upsert({
+      where: { queryKey: key },
+      create: { queryKey: key, platform, fetchedAt: now },
+      update: { fetchedAt: now },
+    })
     await prisma.leadPoolPost.createMany({
-      data: [...scores].map(([rawPostId, relevance]) => ({ queryKey, rawPostId, relevance })),
+      data: [...scores].map(([rawPostId, relevance]) => ({ queryKey: key, rawPostId, relevance })),
       skipDuplicates: true,
     })
-    return scores.size
   }
 
   /**
@@ -672,8 +698,7 @@ export class LeadFinderService {
     }
     const unchecked = posts.filter((p) => !verdicts.has(p.id))
     if (unchecked.length) {
-      const topic = profile.topicKeywords.length ? profile.topicKeywords : profile.keywords
-      const fresh = await this.classifier.finalCheck(unchecked, topic)
+      const fresh = await this.classifier.finalCheck(unchecked, topicOf(profile))
       for (const [postId, verdict] of fresh) {
         verdicts.set(postId, verdict)
         try {
@@ -684,34 +709,6 @@ export class LeadFinderService {
       }
     }
     return posts.filter((p) => verdicts.get(p.id) === 'no').map((p) => p.id)
-  }
-
-  /** The most new leads the user may get, and since when they are counted. */
-  private leadLimit(user: AuthUser): { max: number; since: Date } {
-    // A demo's limit is for its whole life, not per day.
-    if (user.isDemo) return { max: DEMO_MAX_LEADS, since: new Date(0) }
-    // Local testing (LEAD_FINDER_UNLIMITED_SEARCHES) lifts the cap too.
-    const unlimited = user.role === 'SUPERADMIN' || unlimitedSearches()
-    return { max: unlimited ? Infinity : leadFinderConfig().maxNewLeads, since: currentDayStart() }
-  }
-
-  /** New leads the user can still get today (admins: no limit). */
-  async leadsLeftToday(user: AuthUser): Promise<number> {
-    const { max, since } = this.leadLimit(user)
-    return max === Infinity ? max : Math.max(max - (await this.newSince(user.id, since)).length, 0)
-  }
-
-  /**
-   * Platform of each lead the user got since `since` (normally 9 AM IST).
-   * Manual and automatic searches both count; possible spam
-   * and hidden leads don't use up the user's places.
-   */
-  private async newSince(userId: string, since: Date): Promise<LeadPlatform[]> {
-    const leads = await prisma.finderLead.findMany({
-      where: { AND: [visibleLeads(userId), { createdAt: { gte: since }, rawPost: { spamReason: null } }] },
-      select: { rawPost: { select: { platform: true } } },
-    })
-    return leads.map((l) => l.rawPost.platform)
   }
 
   private async attachPossibleSpam(
@@ -791,77 +788,40 @@ export class LeadFinderService {
   }
 
   /**
-   * Counts a background search the user didn't wait for: if any of its jobs
-   * completed, today's search is used (dated when it finished). Failed or
-   * lost jobs don't count.
+   * Starts a fetch for each platform, unless the same search ran in the last
+   * `reuseMinutes` (then its posts are used, without Apify).
    */
-  private async settlePendingSearch(user: AuthUser): Promise<boolean> {
-    const userId = user.id
-    const pending = await takePendingSearch(this.redis, userId)
-    if (!pending) return false
-    for (const jobId of pending.jobIds) {
-      const readyAt = cachedReadyAt(jobId)
-      if (readyAt !== null) {
-        if (Date.now() < readyAt) {
-          await setPendingSearch(this.redis, userId, pending.jobIds)
-          return false
-        }
-        await this.recordSearch(user, new Date(readyAt))
-        return true
-      }
-      const job = await this.queue.getJob(jobId)
-      const state = job ? await job.getState() : 'missing'
-      if (state === 'completed') {
-        await this.recordSearch(user, new Date(job?.finishedOn ?? Date.now()))
-        return true
-      }
-      if (state === 'missing') {
-        // Completed jobs are removed after an hour: a pool written since the
-        // search started means it succeeded.
-        const pool = await prisma.leadPool.findUnique({ where: { queryKey: queryKeyFromJobId(jobId) } })
-        if (pool && pool.fetchedAt.getTime() >= new Date(pending.startedAt).getTime() - leadFinderConfig().freshMinutes * 60_000) {
-          await this.recordSearch(user, pool.fetchedAt)
-          return true
-        }
-      }
-      if (state !== 'failed' && state !== 'missing') {
-        // Still running: keep waiting for it.
-        await setPendingSearch(this.redis, userId, pending.jobIds)
-        return false
-      }
-    }
-    return false
-  }
-
-  /**
-   * Scheduled search (9 AM / 9 PM IST): starts a fresh fetch for each of the
-   * given platforms, unless one ran in the last `skipIfFetchedWithinMinutes`
-   * (e.g. the user just searched). Returns the jobs to wait for. Doesn't use
-   * the user's one manual search a day.
-   */
-  async startScheduledFetch(
+  private async startFetches(
+    user: AuthUser,
     profile: SearchProfile,
-    skipIfFetchedWithinMinutes: number,
-    platforms: LeadPlatform[] = profile.platforms,
-  ): Promise<string[]> {
+    platforms: LeadPlatform[],
+    reuseMinutes: number,
+  ): Promise<StartedFetch[]> {
     const { freshMinutes } = leadFinderConfig()
-    const recentSince = new Date(Date.now() - skipIfFetchedWithinMinutes * 60_000)
-    const jobIds: string[] = []
+    const recentSince = new Date(Date.now() - reuseMinutes * 60_000)
+    const fetches: StartedFetch[] = []
     for (const platform of platforms) {
       const queryKey = this.queryKeyFor(profile, platform)
       const pool = await prisma.leadPool.findUnique({ where: { queryKey }, select: { fetchedAt: true } })
-      if (pool && pool.fetchedAt > recentSince) continue
+      if (pool && pool.fetchedAt > recentSince) {
+        fetches.push({ platform, jobId: null })
+        continue
+      }
 
       const token = await this.limits.acquireFetchLock(queryKey, LOCK_TTL_SECONDS)
       if (!token) {
-        // Already being fetched (another profile with the same search, or the user): wait on that job.
-        const running = await this.limits.getLockedJob(queryKey)
-        if (running) jobIds.push(running)
+        // Already being fetched for another user with the same search: wait on that job.
+        fetches.push({ platform, jobId: await this.limits.getLockedJob(queryKey) })
         continue
       }
       const jobId = buildFetchJobId(queryKey, freshMinutes)
-      await this.limits.setLockedJob(queryKey, jobId, LOCK_TTL_SECONDS)
       try {
+        if (platform === 'FACEBOOK' && !(await this.limits.takeDailyFacebookSearch(user.id))) {
+          await this.limits.releaseFetchLock(queryKey, token)
+          fetches.push({ platform, jobId: null, skip: true })
+          continue
+        }
+        await this.limits.setLockedJob(queryKey, jobId, LOCK_TTL_SECONDS)
         await this.queue.add(
           {
             queryKey,
@@ -878,30 +838,17 @@ export class LeadFinderService {
         await this.limits.releaseFetchLock(queryKey, token)
         throw err
       }
-      jobIds.push(jobId)
+      fetches.push({ platform, jobId })
     }
-    return jobIds
+    return fetches
   }
 
   /** Where a fetch job is. A job no longer in the queue completed (completed jobs are removed after an hour, failed ones after a day). */
-  async fetchState(jobId: string): Promise<'running' | 'completed' | 'failed'> {
+  private async fetchState(jobId: string): Promise<'running' | 'completed' | 'failed'> {
     const job = await this.queue.getJob(jobId)
     if (!job) return 'completed'
     const state = await job.getState()
     return state === 'completed' || state === 'failed' ? state : 'running'
-  }
-
-  /**
-   * After each step of a scheduled search: adds the new buyers to the user's
-   * leads, within the daily limit. Weaker leads only top up after the last step.
-   */
-  async attachScheduledResults(user: AuthUser, profile: SearchProfile, lastStep = true): Promise<number> {
-    return this.attachPools(user, profile, profile.platforms, undefined, lastStep)
-  }
-
-  /** Turns whatever is saved for the profile's searches into the user's leads. */
-  private async attachSavedPools(user: AuthUser, profile: SearchProfile): Promise<number> {
-    return this.attachPools(user, profile, profile.platforms)
   }
 
   private async getOwnedProfile(userId: string, profileId: string) {
@@ -974,6 +921,49 @@ interface OwnedLeads {
 }
 
 type SelectedPost = Prisma.SocialRawPostGetPayload<{ select: ReturnType<typeof rankedPostSelect> }>
+type SavedPost = Prisma.SocialRawPostGetPayload<{ select: ReturnType<typeof savedPostSelect> }>
+
+/** What the business sells: what posts are scored against. */
+const topicOf = (profile: SearchProfile) => (profile.topicKeywords.length ? profile.topicKeywords : profile.keywords)
+
+function exclusionFilter(profile: SearchProfile) {
+  const exclusions = normalizeTerms(profile.exclusions)
+  return (p: { title: string | null; body: string }) => !matchesExclusion(`${p.title ?? ''}\n${p.body}`, exclusions)
+}
+
+/**
+ * Which saved buyers may go to this profile. For a business that serves one
+ * area, posts known to be from elsewhere are left out, so they can't use up
+ * the places of its local search.
+ */
+function savedBuyerFilter(profile: SearchProfile) {
+  const notExcluded = exclusionFilter(profile)
+  const places = profile.area === 'WORLDWIDE' ? null : readPlaceNames(profile.placeNames)
+  return (p: SavedPost) => notExcluded(p) && (!places || matchLocation(p, places) !== 'OUTSIDE')
+}
+
+/** Direct buyers of the last `staleDays`, found by any search. */
+function recentBuyers() {
+  return {
+    classification: 'GENUINE_LEAD',
+    directRequest: true,
+    spamReason: null,
+    postedAt: { gte: new Date(Date.now() - leadFinderConfig().staleDays * 86_400_000) },
+  } satisfies Prisma.SocialRawPostWhereInput
+}
+
+/** Those scored at least `relevance` for one kind of business (savedBuyersKey). */
+function savedBuyers(key: string, relevance: number) {
+  return {
+    ...recentBuyers(),
+    poolLinks: { some: { queryKey: key, relevance: { gte: relevance } } },
+  } satisfies Prisma.SocialRawPostWhereInput
+}
+
+/** New leads start as UNKNOWN: places them against the business location (none set: UNKNOWN is right). */
+async function placeNewLeads(userId: string, profile: SearchProfile, added: number) {
+  if (added > 0 && readPlaceNames(profile.placeNames)) await recomputeLocationMatches(userId, profile.placeNames)
+}
 
 /** Best match first, one post per person, without posts or people the user already has. */
 function newPeople(posts: SelectedPost[], owned: OwnedLeads): SelectedPost[] {
@@ -994,6 +984,16 @@ function rankedPostSelect(queryKey: string) {
     body: true,
     source: true,
     poolLinks: { where: { queryKey }, select: { relevance: true } },
+  } satisfies Prisma.SocialRawPostSelect
+}
+
+/** The same, with where the author is. */
+function savedPostSelect(queryKey: string) {
+  return {
+    ...rankedPostSelect(queryKey),
+    placeCity: true,
+    placeState: true,
+    placeCountry: true,
   } satisfies Prisma.SocialRawPostSelect
 }
 

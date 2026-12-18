@@ -28,13 +28,13 @@ const row = (over: any = {}) => ({
 beforeEach(() => jest.resetAllMocks())
 
 describe('DemoAccountsService', () => {
-  const leadFinder = { settleDemoSearch: jest.fn() }
+  const leadFinder = { isSearching: jest.fn() }
   const autopost = { disconnectAccount: jest.fn() }
   const searchProfiles = { syncAutoProfile: jest.fn() }
   const watcher = new WebsiteWatcherService({ get: () => 'key' } as any, {} as any, {} as any, {} as any) as any
   let service: DemoAccountsService
   beforeEach(() => {
-    leadFinder.settleDemoSearch.mockResolvedValue('idle')
+    leadFinder.isSearching.mockResolvedValue(false)
     searchProfiles.syncAutoProfile.mockResolvedValue({})
     service = new DemoAccountsService(leadFinder as any, searchProfiles as any, autopost as any, { log: jest.fn() } as any, watcher)
   })
@@ -61,17 +61,16 @@ describe('DemoAccountsService', () => {
 
   it('lists status, delete flag and search state, never a password', async () => {
     const searchedAt = new Date()
-    db.user.findMany.mockResolvedValueOnce([{ id: 'd1', role: 'USER' }]).mockResolvedValueOnce([
+    db.user.findMany.mockResolvedValueOnce([
       row(),
       row({ id: 'd2', demoExpiresAt: new Date(Date.now() - 1000), demoSearchedAt: searchedAt, _count: { finderLeads: 2 } }),
     ])
     db.user.count.mockResolvedValue(2)
     const { data } = await service.list({})
-    expect(leadFinder.settleDemoSearch).toHaveBeenCalledWith({ id: 'd1', role: 'USER', isDemo: true })
     expect(data[0]).toMatchObject({ status: 'ACTIVE', showDelete: false, searchStatus: 'PENDING', leadsFound: 0 })
     expect(data[1]).toMatchObject({ status: 'EXPIRED', showDelete: true, searchStatus: 'DONE', searchedAt, leadsFound: 2 })
     expect(data[0]).not.toHaveProperty('password')
-    expect(db.user.findMany.mock.calls[1][0].where.isDemo).toBe(true)
+    expect(db.user.findMany.mock.calls[0][0].where.isDemo).toBe(true)
   })
 
   it('deletes a demo account, even when a social account cannot be disconnected', async () => {
@@ -105,7 +104,7 @@ describe('DemoAccountsService', () => {
       db.user.findFirst.mockResolvedValueOnce(found({ demoExpiresAt: new Date(0) }))
       await expect(service.setKeywords('d1', ['seo'], admin)).rejects.toThrow('expired')
       db.user.findFirst.mockResolvedValue(found())
-      leadFinder.settleDemoSearch.mockResolvedValueOnce('running')
+      leadFinder.isSearching.mockResolvedValueOnce(true)
       await expect(service.setKeywords('d1', ['seo'], admin)).rejects.toThrow('running')
       expect(db.user.updateMany).not.toHaveBeenCalled()
       db.user.updateMany.mockResolvedValue({ count: 0 })
@@ -173,7 +172,7 @@ describe('DemoAccountsService', () => {
     it('saves nothing when the site cannot be read or a search starts meanwhile', async () => {
       watcher.extractContent.mockRejectedValueOnce(new Error('blocked'))
       await expect(service.analyse('d1', { website: 'a.com' }, admin)).rejects.toThrow('blocked')
-      leadFinder.settleDemoSearch.mockResolvedValueOnce('idle').mockResolvedValueOnce('running')
+      leadFinder.isSearching.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
       await expect(service.analyse('d1', { website: 'a.com' }, admin)).rejects.toThrow('running')
       expect(db.user.updateMany).not.toHaveBeenCalled()
       expect(db.websiteSnapshot.upsert).not.toHaveBeenCalled()

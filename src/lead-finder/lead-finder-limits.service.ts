@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto'
 import { LeadPlatform } from '@prisma/client'
 import { RedisService } from '../common/redis/redis.service'
 import { prisma } from '../lib/prisma'
+import { currentDayStart } from './auto-search-schedule'
 import { leadFinderConfig } from './lead-finder.types'
 
 // Releases the lock only if we still own it, so a slow worker can never delete
@@ -27,6 +28,25 @@ export class LeadFinderLimitsService {
 
   async releaseFetchLock(queryKey: string, token: string): Promise<void> {
     await this.client.sendCommand(['EVAL', RELEASE_LOCK_SCRIPT, '1', `lf:lock:${queryKey}`, token])
+  }
+
+  /** Keeps a lock we hold from expiring while its work goes on. */
+  async extendFetchLock(queryKey: string, ttlSeconds: number): Promise<void> {
+    await this.client.sendCommand(['EXPIRE', `lf:lock:${queryKey}`, String(ttlSeconds)])
+  }
+
+  async isFetchLocked(queryKey: string): Promise<boolean> {
+    return !!(await this.client.sendCommand(['GET', `lf:lock:${queryKey}`]))
+  }
+
+  /**
+   * Facebook costs the most, so it is searched once a day (9 AM to 9 AM IST) per
+   * user. Counted when the search starts: a failed one can cost money too.
+   * Returns false when today's was used.
+   */
+  async takeDailyFacebookSearch(userId: string): Promise<boolean> {
+    const key = `lf:facebook:${userId}:${currentDayStart().toISOString()}`
+    return String(await this.client.sendCommand(['SET', key, '1', 'NX', 'EX', String(25 * 3_600)])) === 'OK'
   }
 
   /** The job the lock holder enqueued, so a waiting request can poll the same job. */

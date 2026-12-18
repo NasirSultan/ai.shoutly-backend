@@ -97,8 +97,6 @@ export class DemoAccountsService {
     const limit = query.limit ?? 20
     const now = new Date()
 
-    await this.settleFinishedSearches()
-
     const where: Prisma.UserWhereInput = {
       isDemo: true,
       ...(query.status === 'ACTIVE' ? { demoExpiresAt: { gt: now } } : {}),
@@ -241,10 +239,9 @@ export class DemoAccountsService {
     if (isDemoExpired({ isDemo: true, demoExpiresAt: demo.demoExpiresAt })) {
       throw new ConflictException('This demo account has expired.')
     }
-    if ((await this.leadFinder.settleDemoSearch({ id, role: demo.role, isDemo: true })) === 'running') {
+    if (await this.leadFinder.isSearching(id)) {
       throw new ConflictException("The client's lead search is running. Try again when it finishes.")
     }
-    // Settling may just have counted the search.
     if (await readDemoSearchedAt(id)) throw new ConflictException(SEARCH_USED_MESSAGE)
   }
 
@@ -262,24 +259,6 @@ export class DemoAccountsService {
     } catch (err) {
       this.logger.warn(`Demo ${id}: could not refresh the search profile: ${(err as Error).message}`)
     }
-  }
-
-  /**
-   * A client who closed the page during their search isn't there to have it
-   * counted, so it is counted here. Keeps "PENDING" in the list true.
-   */
-  private async settleFinishedSearches() {
-    const waiting = await prisma.user.findMany({
-      where: { isDemo: true, demoSearchedAt: null, searchProfiles: { some: {} } },
-      select: { id: true, role: true },
-    })
-    await Promise.all(
-      waiting.map((u) =>
-        this.leadFinder
-          .settleDemoSearch({ id: u.id, role: u.role, isDemo: true })
-          .catch((err) => this.logger.warn(`Demo ${u.id}: could not check the search: ${(err as Error).message}`)),
-      ),
-    )
   }
 
   /** The saved analysis the client's account uses now; null = none yet. */

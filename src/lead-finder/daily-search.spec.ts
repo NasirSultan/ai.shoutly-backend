@@ -1,5 +1,5 @@
 import { currentDayStart, currentRunStart, nextRunAt } from './auto-search-schedule'
-import { searchState } from './daily-search'
+import { SearchHistory, searchState } from './daily-search'
 
 const at = (iso: string) => new Date(iso).getTime()
 
@@ -28,30 +28,30 @@ describe('automatic search times', () => {
 })
 
 describe('"Get leads" availability', () => {
-  const now = at('2026-12-08T05:00:00Z')
+  const now = at('2026-12-08T12:00:00Z') // 5:30 PM IST
   const hoursAgo = (h: number) => new Date(now - h * 3_600_000).toISOString()
+  const state = (over: Partial<SearchHistory> = {}) =>
+    searchState({ searches: [], lastManual: null, auto: null, leadsLeft: 10, ...over }, now)
+  const tomorrow = '2026-12-09T03:30:00.000Z' // 9 AM IST
   beforeEach(() => delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES)
 
-  it('is available for the first search', () => {
-    expect(searchState(null, null, false, now)).toMatchObject({ searchesLeftToday: 1, searchReason: 'first' })
+  it('starts with 2 searches, and shows no automatic one while it is paused', () => {
+    expect(state()).toMatchObject({ searchesLeftToday: 2, searchReason: 'first', nextSearchAt: null, nextAutoSearchAt: null })
   })
 
-  it('is off after a manual or automatic search worked', () => {
-    expect(searchState(hoursAgo(2), null, false, now).searchesLeftToday).toBe(0)
-    expect(searchState(null, { at: hoursAgo(1), ok: true }, false, now).searchesLeftToday).toBe(0)
+  it('waits 6 hours between the two', () => {
+    expect(state({ searches: [hoursAgo(5)], lastManual: hoursAgo(5) })).toMatchObject({
+      searchesLeftToday: 0, searchBlockedBy: 'gap', nextSearchAt: '2026-12-08T13:00:00.000Z',
+    })
+    expect(state({ searches: [hoursAgo(7)], lastManual: hoursAgo(7) })).toMatchObject({ searchesLeftToday: 1, searchBlockedBy: null, searchReason: null })
   })
 
-  it('comes back when the automatic search failed, until a manual search works', () => {
-    const failed = { at: hoursAgo(1), ok: false }
-    expect(searchState(hoursAgo(10), failed, false, now)).toMatchObject({ searchesLeftToday: 1, searchReason: 'auto-failed' })
-    expect(searchState(hoursAgo(0.5), failed, false, now).searchesLeftToday).toBe(0)
+  it('stops after 2 searches or 10 leads until 9 AM IST', () => {
+    expect(state({ searches: [hoursAgo(8), hoursAgo(1)] })).toMatchObject({ searchesLeftToday: 0, searchBlockedBy: 'searches', nextSearchAt: tomorrow })
+    expect(state({ searches: [hoursAgo(8)], leadsLeft: 0 })).toMatchObject({ searchesLeftToday: 0, searchBlockedBy: 'leads', nextSearchAt: tomorrow })
   })
 
-  it('comes back when an automatic search was missed', () => {
-    expect(searchState(null, { at: hoursAgo(15), ok: true }, false, now).searchesLeftToday).toBe(1)
-  })
-
-  it('has no limit for admins', () => {
-    expect(searchState(hoursAgo(1), null, true, now).searchesLeftToday).toBeNull()
+  it('does not count searches from before 9 AM IST', () => {
+    expect(state({ searches: [hoursAgo(20), hoursAgo(9)] }).searchesLeftToday).toBe(2)
   })
 })

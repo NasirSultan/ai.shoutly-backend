@@ -81,19 +81,21 @@ export function enabledPlatforms(): LeadPlatform[] {
 }
 
 /**
- * The order of an automatic search, cheapest first. A step runs only while the
- * user still has places left today, so the paid platforms (Facebook costs the
+ * The order platforms are searched in, cheapest first, after our own saved
+ * buyers. A step runs only while the user still has places left today, so the paid platforms (Facebook costs the
  * most) are searched only when the cheaper ones didn't find enough buyers.
  */
 export const SEARCH_STEPS: LeadPlatform[][] = [['REDDIT', 'X'], ['LINKEDIN'], ['FACEBOOK']]
 
 export const leadFinderConfig = () => ({
-  /** Same search again within this time (12 hours) reuses saved posts, no Apify call */
+  /** One fetch job per search in this time (12 hours) */
   freshMinutes: Number(process.env.LEAD_FINDER_FRESH_MINUTES ?? 720),
+  /** "Get leads" uses a same search's posts again when fetched this recently (less than the 6 hours between a user's searches) */
+  reuseMinutes: 300,
   /** A search answered from saved posts takes this long (random between the two), like a real one */
   cachedWaitMinSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MIN_SECONDS ?? 20),
   cachedWaitMaxSeconds: Number(process.env.LEAD_FINDER_CACHED_WAIT_MAX_SECONDS ?? 30),
-  /** Most new leads a user gets a day (9 AM to 9 AM IST), all searches together (admins: no limit) */
+  /** Most new leads a user gets a day (9 AM to 9 AM IST), all searches together (admins too) */
   maxNewLeads: Number(process.env.LEAD_FINDER_MAX_NEW_LEADS ?? 10),
   minScore: Number(process.env.LEAD_FINDER_MIN_SCORE ?? 50),
   minRelevance: Number(process.env.LEAD_FINDER_MIN_RELEVANCE ?? 50),
@@ -101,7 +103,7 @@ export const leadFinderConfig = () => ({
   minLeads: Number(process.env.LEAD_FINDER_MIN_LEADS ?? 5),
   /** Weakest relevance a top-up lead may have, so unrelated posts never fill in */
   fillMinRelevance: Number(process.env.LEAD_FINDER_FILL_MIN_RELEVANCE ?? 20),
-  /** Most saved buyers from other searches checked against one search at a time (newest first) */
+  /** Most saved buyers scored per platform in one search (newest first); each is scored once per kind of business */
   savedLeadsChecked: 75,
   redditLimit: Number(process.env.LEAD_FINDER_REDDIT_LIMIT ?? 100),
   /** Posts from the extra local-subreddit run (location-aware search) */

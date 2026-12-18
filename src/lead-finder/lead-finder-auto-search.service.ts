@@ -5,12 +5,12 @@ import { prisma } from '../lib/prisma'
 import { RedisService } from '../common/redis/redis.service'
 import { MonitoringService } from '../monitoring/monitoring.service'
 import { SearchProfilesService } from '../search-profiles/search-profiles.service'
-import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE, currentRunStart } from './auto-search-schedule'
+import { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE, autoSearchEnabled, currentRunStart } from './auto-search-schedule'
 import { readSearchTimes, recordAutoRun } from './daily-search'
 import { LeadFinderUser, hasLeadFinderAccess } from './lead-finder-access'
 import { LeadFinderLimitsService } from './lead-finder-limits.service'
 import { LeadFinderService } from './lead-finder.service'
-import { SEARCH_STEPS, leadFinderConfig } from './lead-finder.types'
+import { leadFinderConfig } from './lead-finder.types'
 
 export { AUTO_SEARCH_CRON, AUTO_SEARCH_TIMEZONE }
 
@@ -47,10 +47,9 @@ export interface AutoRunSummary {
 /**
  * At 9 AM and 9 PM IST, finds leads for every user with Lead Finder access:
  * rebuilds their profile from their latest Website Analysis keywords and
- * location, and adds new buyers, up to 10 a day. Platforms are searched
- * cheapest first (SEARCH_STEPS), stopping once the day's leads are found.
- * Each user's result is recorded: if it failed, "Get leads" turns on for them
- * (see daily-search.ts).
+ * location and runs the same search as "Get leads" (searchInSteps), up to 10
+ * new buyers a day.
+ * Paused for now (AUTO_SEARCH_PAUSED in auto-search-schedule.ts).
  * Off when LEAD_FINDER_AUTO_SEARCH=false, and with the other crons when
  * DISABLE_BACKGROUND_JOBS=true (no ScheduleModule).
  */
@@ -69,7 +68,7 @@ export class LeadFinderAutoSearchService {
 
   @Cron(AUTO_SEARCH_CRON, { name: 'leadFinderAutoSearch', timeZone: AUTO_SEARCH_TIMEZONE })
   async scheduledRun() {
-    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false') {
+    if (!autoSearchEnabled()) {
       void this.monitoring.heartbeat('leadFinderAutoSearch')
       return
     }
@@ -83,7 +82,7 @@ export class LeadFinderAutoSearchService {
    */
   @Cron(CronExpression.EVERY_10_MINUTES, { name: 'leadFinderAutoSearchCatchUp' })
   async catchUp() {
-    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false' || this.running) return
+    if (!autoSearchEnabled() || this.running) return
     const slot = currentRunStart()
     const age = Date.now() - slot.getTime()
     if (age < CATCH_UP_AFTER_MS || age > MAX_RUN_MS) return
@@ -99,7 +98,7 @@ export class LeadFinderAutoSearchService {
    * Returns true when a search was started.
    */
   async ensureCurrentRun(user: LeadFinderUser): Promise<boolean> {
-    if (process.env.LEAD_FINDER_AUTO_SEARCH === 'false' || user.isDemo) return false
+    if (!autoSearchEnabled() || user.isDemo) return false
     const slot = currentRunStart()
     const times = await readSearchTimes(this.redis, user.id)
     if (!times?.auto && !times?.lastManual) return false
@@ -195,44 +194,27 @@ export class LeadFinderAutoSearchService {
     let ok = true
     let added = 0
     for (const profile of profiles) {
-      const steps = SEARCH_STEPS.map((step) => step.filter((p) => profile.platforms.includes(p))).filter((s) => s.length)
-      for (const [i, platforms] of steps.entries()) {
-        try {
-          if ((await this.leadFinder.leadsLeftToday(user)) <= 0) {
-            this.logger.log(`Automatic search: user ${user.id} has today's leads, skipped ${steps.slice(i).flat().join(', ')}`)
-            break
-          }
-          // Steps run one after another, so a user can take longer than the locks last.
-          await this.renewLock(this.userLockKey(user.id, slot))
-          if (!locked) await this.renewRunLock(slot)
-          await this.waitForApifyBudget(platforms)
-          const jobIds = await this.leadFinder.startScheduledFetch(profile, SKIP_IF_FETCHED_WITHIN_MINUTES, platforms)
-          if (!(await this.waitFor(jobIds))) ok = false
-          // Even after a failure: buyers from earlier searches may still be waiting.
-          added += await this.leadFinder.attachScheduledResults(user, profile, i === steps.length - 1)
-        } catch (err) {
-          ok = false
-          this.logger.error(`Automatic search (${platforms.join(', ')}) failed for profile ${profile.id}: ${(err as Error).message}`)
-        }
+      try {
+        const result = await this.leadFinder.searchInSteps(user, profile, {
+          reuseMinutes: SKIP_IF_FETCHED_WITHIN_MINUTES,
+          stepWaitMs: MAX_FETCH_WAIT_MS,
+          pollMs: POLL_MS,
+          beforeStep: async (platforms) => {
+            // Steps run one after another, so a user can take longer than the locks last.
+            await this.renewLock(this.userLockKey(user.id, slot))
+            if (!locked) await this.renewRunLock(slot)
+            await this.waitForApifyBudget(platforms)
+          },
+        })
+        if (result.failed.length) ok = false
+        added += result.leadsAdded
+      } catch (err) {
+        ok = false
+        this.logger.error(`Automatic search failed for profile ${profile.id}: ${(err as Error).message}`)
       }
     }
     await recordAutoRun(this.redis, user.id, ok)
     return { ok, added }
-  }
-
-  /** True when every fetch completed; false when one failed or took too long. */
-  private async waitFor(jobIds: string[]): Promise<boolean> {
-    const deadline = Date.now() + MAX_FETCH_WAIT_MS
-    let pending = jobIds
-    let ok = true
-    while (pending.length) {
-      if (Date.now() > deadline) return false
-      await sleep(POLL_MS)
-      const states = await Promise.all(pending.map((id) => this.leadFinder.fetchState(id).catch(() => 'running' as const)))
-      if (states.includes('failed')) ok = false
-      pending = pending.filter((_, i) => states[i] === 'running')
-    }
-    return ok
   }
 
   /**
