@@ -298,6 +298,7 @@ import { Express } from 'express'
 import OpenAI from 'openai'
 import { prisma } from '../lib/prisma'
 import { AiUsageLogService } from '../ai-usage/ai-usage-log.service'
+import { MonitoringService } from '../monitoring/monitoring.service'
 
 const deepseek = new OpenAI({
   apiKey: process.env.DEEPSEEK_API_KEY,
@@ -354,8 +355,15 @@ export class PostGeneratorService {
   constructor(
     private readonly geminiService: GeminiService,
     private readonly imgbbService: ImgbbService,
-    private readonly aiUsageLogService: AiUsageLogService
+    private readonly aiUsageLogService: AiUsageLogService,
+    private readonly monitoring: MonitoringService,
   ) {}
+
+  // Counts a failed DeepSeek request for monitoring; the caller still gets the error.
+  private readonly reportDeepseekError = (error: unknown): never => {
+    void this.monitoring.recordServiceError('deepseek', error)
+    throw error
+  }
 
   async generateMixedPosts(
     subIndustryId: string | undefined,
@@ -403,7 +411,7 @@ export class PostGeneratorService {
                 `${userPrompt} (variation ${i + j + 1})`
               ),
             }],
-          })
+          }).catch(this.reportDeepseekError)
         )
       )
 
@@ -795,7 +803,7 @@ async generateTextStreamed(
   const completion = await deepseek.chat.completions.create({
     model: 'deepseek-chat',
     messages: [{ role: 'user', content: prompt }],
-  })
+  }).catch(this.reportDeepseekError)
 
   this.aiUsageLogService.logText({
     userId: null,
@@ -823,7 +831,7 @@ async generateHashtagsStreamed(
   const completion = await deepseek.chat.completions.create({
     model: 'deepseek-chat',
     messages: [{ role: 'user', content: prompt }],
-  })
+  }).catch(this.reportDeepseekError)
 
   this.aiUsageLogService.logText({
     userId: null,

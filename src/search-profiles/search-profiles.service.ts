@@ -432,7 +432,7 @@ List subreddits from most active to least, and only ones whose main purpose is t
       place.countrySubreddits = rankLocalSubreddits(place.countrySubreddits, country, place.country)
       return { place, fromAi: true }
     } catch (error: any) {
-      void this.monitoring.recordServiceError('deepseek')
+      void this.monitoring.recordServiceError('deepseek', error)
       this.logger.warn(`DeepSeek place suggestions failed, using the typed location: ${error?.message ?? error}`)
       return { place: parsePlaceSuggestions(null, input), fromAi: false }
     }
@@ -609,7 +609,7 @@ Never use "services", "agency", "company", "clients" or "hiring" in them: those 
       })
       raw = completion.choices[0]?.message?.content ?? ''
     } catch (error: any) {
-      void this.monitoring.recordServiceError('deepseek')
+      void this.monitoring.recordServiceError('deepseek', error)
       // Provider details stay in the server log; the user gets a plain message.
       this.logger.error(`DeepSeek profile suggestions failed: ${error?.message ?? error}`)
       throw new BadGatewayException("Couldn't build suggestions right now. Fill in the profile by hand or try again later.")

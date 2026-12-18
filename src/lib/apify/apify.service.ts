@@ -12,6 +12,13 @@ export interface ActorRunResult {
   status: string
 }
 
+export interface ApifyCredit {
+  usedUsd: number
+  limitUsd: number
+  /** When the monthly usage goes back to zero */
+  resetsAt: Date
+}
+
 const SAMPLES_DIR = path.join(process.cwd(), 'samples')
 
 // Thin wrapper over apify-client. Platform-specific input/output mapping lives
@@ -54,8 +61,24 @@ export class ApifyService {
       this.logger.log(`Run ${run.id} finished with ${items.length} items (${statusMessage})`)
       return { items, statusMessage, status: run.status }
     } catch (err) {
-      void this.monitoring.recordServiceError('apify')
+      void this.monitoring.recordServiceError('apify', err)
       throw err
+    }
+  }
+
+  /** This month's credit use and limit. Runs no actor. Null when Apify isn't in use. */
+  async getCredit(): Promise<ApifyCredit | null> {
+    const token = process.env.APIFY_TOKEN
+    if (!token || this.isMock) return null
+    // Own client: the default one retries for minutes, which would hold up the watchdog.
+    const account = await new ApifyClient({ token, maxRetries: 2, timeoutSecs: 15 }).user('me').limits()
+    const limitUsd = account?.limits.maxMonthlyUsageUsd
+    if (!account || !limitUsd) return null
+    return {
+      usedUsd: account.current.monthlyUsageUsd,
+      limitUsd,
+      // endAt is the last millisecond of the billing month.
+      resetsAt: new Date(new Date(account.monthlyUsageCycle.endAt).getTime() + 1),
     }
   }
 

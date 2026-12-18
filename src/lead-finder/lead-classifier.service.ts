@@ -317,7 +317,7 @@ export class LeadClassifierService {
             out.set(batch[i].id, relevance),
           )
         } catch (err: any) {
-          void this.monitoring.recordServiceError('deepseek')
+          void this.monitoring.recordServiceError('deepseek', err)
           this.logger.warn(`Scoring saved leads failed: ${err?.message ?? err}`)
         }
       }),
@@ -359,7 +359,7 @@ export class LeadClassifierService {
             out.set(batch[i].id, verdict),
           )
         } catch (err: any) {
-          void this.monitoring.recordServiceError('deepseek')
+          void this.monitoring.recordServiceError('deepseek', err)
           this.logger.warn(`Final lead check failed: ${err?.message ?? err}`)
         }
       }),
@@ -394,7 +394,7 @@ export class LeadClassifierService {
         if (parsed) return parsed
         this.logger.warn(`DeepSeek returned unusable lead JSON (attempt ${attempt}): ${raw.slice(0, 200)}`)
       } catch (err: any) {
-        void this.monitoring.recordServiceError('deepseek')
+        void this.monitoring.recordServiceError('deepseek', err)
         this.logger.warn(`DeepSeek lead classification failed (attempt ${attempt}): ${err?.message ?? err}`)
       }
     }

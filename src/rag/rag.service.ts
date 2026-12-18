@@ -13,6 +13,7 @@ import { UploadDocumentDto } from './dto/upload-document.dto'
 import { BulkUploadDto } from './dto/bulk-upload.dto'
 import { ChatQueryDto } from './dto/chat-query.dto'
 import { AiUsageLogService } from '../ai-usage/ai-usage-log.service'
+import { MonitoringService } from '../monitoring/monitoring.service'
 import { Cta } from './chatbot-flow.config'
 import { RedisService } from '../common/redis/redis.service'
 import { randomUUID } from 'crypto'
@@ -417,9 +418,23 @@ export class RagService {
     private readonly prisma: PrismaService,
     private readonly aiUsageLogService: AiUsageLogService,
     private readonly redis: RedisService,
+    private readonly monitoring: MonitoringService,
   ) {
     this.conversationMemory = new ConversationMemory(this.redis)
     this.semanticCache = new SemanticCache(this.redis)
+  }
+
+  // withRetry, and reports the final failure to monitoring.
+  private async callAi<T>(
+    service: 'openai' | 'deepseek',
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await withRetry(fn)
+    } catch (error) {
+      void this.monitoring.recordServiceError(service, error)
+      throw error
+    }
   }
 
   async embedText(
@@ -427,7 +442,7 @@ export class RagService {
     context?: AiUsageContext,
   ): Promise<number[]> {
     try {
-      const response = await withRetry(() =>
+      const response = await this.callAi('openai', () =>
         openai.embeddings.create({
           model: 'text-embedding-3-small',
           input: text,
@@ -464,7 +479,7 @@ export class RagService {
   // outage never takes the whole chatbot down with it.
   private async moderateInput(text: string): Promise<boolean> {
     try {
-      const result = await withRetry(() =>
+      const result = await this.callAi('openai', () =>
         openai.moderations.create({
           model: 'omni-moderation-latest',
           input: text,
@@ -648,7 +663,7 @@ Return JSON only:
 {"language":"<original language and script>","rewrittenQuery":"<clear English query>"}`
 
     try {
-      const completion = await withRetry(() =>
+      const completion = await this.callAi('deepseek', () =>
         deepseek.chat.completions.create({
           model: CHAT_MODEL,
           messages: [{ role: 'user', content: prompt }],
@@ -1054,7 +1069,7 @@ JSON only:
     )
 
     try {
-      const completion = await withRetry(() =>
+      const completion = await this.callAi('deepseek', () =>
         deepseek.chat.completions.create({
           model: CHAT_MODEL,
           messages: [{ role: 'user', content: prompt }],
@@ -1408,7 +1423,7 @@ Rules:
       { asType: 'generation' },
     )
 
-    const stream = await withRetry(() =>
+    const stream = await this.callAi('deepseek', () =>
       deepseek.chat.completions.create({
         model: CHAT_MODEL,
         messages: [{ role: 'user', content: prompt }],

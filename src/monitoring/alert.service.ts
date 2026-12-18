@@ -15,9 +15,12 @@ export interface AlertInput {
   severity: AlertSeverity
   title: string
   details?: string[]
+  // Email again only after this long (default 30 minutes). Repeats inside a
+  // custom window are not added to the history, so they can't fill it up.
+  throttleMs?: number
 }
 
-export interface AlertRecord extends AlertInput {
+export interface AlertRecord extends Omit<AlertInput, 'throttleMs'> {
   id: string
   createdAt: string
   emailed: boolean
@@ -33,26 +36,43 @@ export class AlertService {
   ) {}
 
   // Records the alert and emails ALERT_EMAILS unless the same problem was
-  // already emailed in the last 30 minutes. Never throws.
-  async notify(alert: AlertInput) {
+  // already emailed in the last 30 minutes (or throttleMs). Never throws.
+  async notify({ throttleMs, ...alert }: AlertInput) {
     const log = `[${alert.severity.toUpperCase()}] ${alert.title}${alert.details?.length ? ` | ${alert.details.join(' | ')}` : ''}`
     if (alert.severity === 'critical') this.logger.error(log)
     else this.logger.warn(log)
 
     try {
       const client = this.redisService.getClient()
-      const fresh = await client.set(REDIS_KEYS.alertThrottle(alert.key), '1', { NX: true, PX: ALERT_THROTTLE_MS })
+      const fresh = await client.set(REDIS_KEYS.alertThrottle(alert.key), '1', {
+        NX: true,
+        PX: throttleMs ?? ALERT_THROTTLE_MS,
+      })
+      if (!fresh && throttleMs) return
 
       const record: AlertRecord = { ...alert, id: randomUUID(), createdAt: new Date().toISOString(), emailed: !!fresh }
       await client.lPush(REDIS_KEYS.alertHistory, JSON.stringify(record))
       await client.lTrim(REDIS_KEYS.alertHistory, 0, ALERT_HISTORY_SIZE - 1)
 
-      if (fresh) await this.email(record)
+      if (fresh) {
+        try {
+          await this.email(record)
+        } catch (err) {
+          // Not sent: don't stay silent for a long throttleMs, retry after 30 minutes.
+          if (throttleMs) await client.pExpire(REDIS_KEYS.alertThrottle(alert.key), ALERT_THROTTLE_MS)
+          throw err
+        }
+      }
     } catch (err) {
       // If Brevo itself is the problem the email can't go out; Sentry still
       // receives it (Sentry emails independently of Brevo).
       captureError(err, 'alerts', { alert })
     }
+  }
+
+  // The problem is over: if it comes back, email straight away.
+  async clear(key: string) {
+    await this.redisService.getClient().del(REDIS_KEYS.alertThrottle(key))
   }
 
   async history(limit = 50): Promise<AlertRecord[]> {
@@ -90,8 +110,16 @@ export class AlertService {
       `<p style="color:#999;font-size:12px">${escapeHtml(footer)}</p></div>`
     const textContent = `${tag}: ${alert.title}\n\n${details.map((d) => `- ${d}`).join('\n')}\n\n${footer}\n`
 
+    // One bad address must not stop the others. Fails only if nobody got it.
+    const errors: unknown[] = []
     for (const email of recipients) {
-      await this.brevoService.sendHtmlEmail({ to: { email }, subject, htmlContent, textContent })
+      try {
+        await this.brevoService.sendHtmlEmail({ to: { email }, subject, htmlContent, textContent })
+      } catch (err) {
+        errors.push(err)
+      }
     }
+    if (errors.length === recipients.length) throw errors[0]
+    if (errors.length) captureError(errors[0], 'alerts', { alert, failedRecipients: errors.length })
   }
 }
