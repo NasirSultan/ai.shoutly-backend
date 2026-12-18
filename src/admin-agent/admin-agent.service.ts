@@ -91,7 +91,7 @@ export class AdminAgentService implements OnModuleInit, OnModuleDestroy {
             ...usage,
             metadata: { step: 'admin_agent', threadId },
           }),
-        onModelError: () => void this.monitoring.recordServiceError('deepseek'),
+        onModelError: (error) => void this.monitoring.recordServiceError('deepseek', error),
       })
     } catch (err) {
       this.logger.error(`Admin agent is disabled, checkpointer setup failed: ${(err as Error).message}`)

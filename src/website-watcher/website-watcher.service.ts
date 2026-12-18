@@ -547,7 +547,7 @@ Rules for keywords:
       })
       raw = completion.choices[0]?.message?.content ?? ''
     } catch (error: any) {
-      void this.monitoring.recordServiceError('deepseek')
+      void this.monitoring.recordServiceError('deepseek', error)
       throw new BadGatewayException(error.message || 'DeepSeek request failed')
     }
 

@@ -187,7 +187,7 @@ export class LeadReplyService {
       if (reply) return reply
       this.logger.warn(`DeepSeek returned an empty reply for lead ${leadId}`)
     } catch (err: any) {
-      void this.monitoring.recordServiceError('deepseek')
+      void this.monitoring.recordServiceError('deepseek', err)
       this.logger.warn(`DeepSeek reply for lead ${leadId} failed: ${err?.message ?? err}`)
     }
     throw new ServiceUnavailableException("Couldn't write a reply right now. Please try again in a moment.")
