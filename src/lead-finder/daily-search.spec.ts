@@ -33,7 +33,12 @@ describe('"Get leads" availability', () => {
   const state = (over: Partial<SearchHistory> = {}) =>
     searchState({ searches: [], lastManual: null, auto: null, leadsLeft: 10, ...over }, now)
   const tomorrow = '2026-12-09T03:30:00.000Z' // 9 AM IST
-  beforeEach(() => delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES)
+
+  it('has no limit for admins', () => {
+    expect(state({ searches: [hoursAgo(2), hoursAgo(1)], lastManual: hoursAgo(1), leadsLeft: Infinity })).toMatchObject({
+      searchesLeftToday: null, searchBlockedBy: null, nextSearchAt: null,
+    })
+  })
 
   it('starts with 2 searches, and shows no automatic one while it is paused', () => {
     expect(state()).toMatchObject({ searchesLeftToday: 2, searchReason: 'first', nextSearchAt: null, nextAutoSearchAt: null })
