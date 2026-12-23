@@ -339,7 +339,10 @@ export class LeadFinderService {
       rawPost: { ...rawPost, ...spamFilter },
       ...(dateRange ? { createdAt: dateRange } : {}),
     }
-    const newest: Prisma.FinderLeadOrderByWithRelationInput[] = [{ rawPost: { postedAt: 'desc' } }, { createdAt: 'desc' }]
+    // Newest = the day the lead was found, not the day the post was written: the
+    // app groups leads by found day ("Found today"), so each day stays together
+    // instead of spreading over several pages.
+    const newest: Prisma.FinderLeadOrderByWithRelationInput[] = [{ createdAt: 'desc' }]
     // `id` last: leads created together share createdAt, and without a unique
     // tie-breaker one lead could show on two pages and another on none.
     const orderBy: Prisma.FinderLeadOrderByWithRelationInput[] = [
