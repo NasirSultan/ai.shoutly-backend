@@ -82,6 +82,9 @@ model User {
   isDemo           Boolean          @default(false)
   demoExpiresAt    DateTime?
   demoSearchedAt   DateTime?
+  // Admin switch (src/lead-finder/apify-switch.ts): false = Lead Finder never
+  // calls Apify for this user and uses only saved posts.
+  leadFinderUseApify Boolean          @default(true)
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
 

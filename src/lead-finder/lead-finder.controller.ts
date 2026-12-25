@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards, ValidationPipe } from '@nestjs/common'
 import { AuthGuard } from '../common/guards/auth.guard'
+import { RolesGuard } from '../common/guards/roles.guard'
 import { LeadFinderService } from './lead-finder.service'
 import { FetchLeadsDto } from './dto/fetch-leads.dto'
 import { ListLeadsDto } from './dto/list-leads.dto'
@@ -7,6 +8,8 @@ import { UpdateLeadDto } from './dto/update-lead.dto'
 import { GenerateReplyDto } from './dto/generate-reply.dto'
 import { LeadReplyService } from './lead-reply.service'
 import { LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
+import { SetApifyDto } from './dto/set-apify.dto'
+import { readApifySwitch, setApifySwitch } from './apify-switch'
 
 @Controller('lead-finder')
 @UseGuards(AuthGuard)
@@ -49,5 +52,19 @@ export class LeadFinderController {
   @Post('leads/:id/reply')
   reply(@Req() req, @Param('id') id: string, @Body(new ValidationPipe({ whitelist: true })) dto: GenerateReplyDto) {
     return this.leadReplyService.getOrCreateReply(req.user, id, dto.regenerate ?? false)
+  }
+
+  // Admin: whether this account's searches may call Apify (default true).
+  // false = saved posts only, same search time.
+  @Get('users/:userId/apify')
+  @UseGuards(new RolesGuard(['SUPERADMIN']))
+  apifySwitch(@Param('userId') userId: string) {
+    return readApifySwitch(userId)
+  }
+
+  @Patch('users/:userId/apify')
+  @UseGuards(new RolesGuard(['SUPERADMIN']))
+  setApify(@Param('userId') userId: string, @Body(new ValidationPipe({ whitelist: true })) dto: SetApifyDto) {
+    return setApifySwitch(userId, dto.useApify)
   }
 }

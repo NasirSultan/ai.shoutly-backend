@@ -2,6 +2,8 @@ const pool = { findUnique: jest.fn() }
 jest.mock('../lib/prisma', () => ({ prisma: { leadPool: { findUnique: (...a: any[]) => pool.findUnique(...a) } } }))
 jest.mock('./lead-classifier.service', () => ({ LeadClassifierService: class {} }))
 jest.mock('./lead-finder-access', () => ({ assertLeadFinderAccess: jest.fn() }))
+let apifyOn = true
+jest.mock('./apify-switch', () => ({ ...jest.requireActual('./apify-switch'), usesApify: async () => apifyOn }))
 let left: number
 jest.mock('./lead-limit', () => ({
   hasNoLimits: (u: any) => u.role === 'SUPERADMIN',
@@ -54,6 +56,7 @@ describe('"Get leads": saved buyers first, then the cheapest platforms', () => {
     jest.useFakeTimers({ now: new Date('2026-12-18T05:00:00Z') }) // 10:30 AM IST
     delete process.env.LEAD_FINDER_UNLIMITED_SEARCHES
     left = 10
+    apifyOn = true
     saved = 0
     perStep = [0, 0, 0]
     failing = []
@@ -98,6 +101,29 @@ describe('"Get leads": saved buyers first, then the cheapest platforms', () => {
     expect(s.REDDIT).toMatchObject({ state: 'completed', skipped: true, leadsAdded: 10 })
     expect(s.REDDIT.searchedAt).toBeTruthy()
     expect(s.FACEBOOK).toMatchObject({ state: 'completed', skipped: true, leadsAdded: 0 })
+  })
+
+  it('Apify off for the user: saved buyers only, no Apify, and a real search time', async () => {
+    apifyOn = false
+    saved = 4
+    perStep = [5, 5, 5]
+    const res = await service.requestLeads(user, 'p1')
+    await jest.advanceTimersByTimeAsync(40_000)
+    expect((await status(res)).REDDIT.state).toBe('running') // still "searching" after 40 s
+    await jest.advanceTimersByTimeAsync(40_000)
+    expect(searched()).toEqual([])
+    expect(service.attachPools).not.toHaveBeenCalled()
+    const s = await status(res)
+    expect(s.REDDIT).toMatchObject({ state: 'completed', skipped: true, leadsAdded: 4 })
+    expect(s.FACEBOOK).toMatchObject({ state: 'completed', skipped: true, leadsAdded: 0 })
+  })
+
+  it('Apify off and no saved buyers: 0 new leads, still no Apify', async () => {
+    apifyOn = false
+    await search()
+    await jest.advanceTimersByTimeAsync(30_000)
+    expect(searched()).toEqual([])
+    expect(left).toBe(10)
   })
 
   it('5 saved + 5 from X, Reddit and LinkedIn: Facebook is skipped', async () => {

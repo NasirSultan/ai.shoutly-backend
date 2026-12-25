@@ -1,5 +1,6 @@
 const db: any = { user: { findMany: jest.fn() }, searchProfile: { findMany: jest.fn() } }
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
+jest.mock('./apify-switch', () => ({ ...jest.requireActual('./apify-switch'), usesApify: async () => true }))
 const access = jest.fn()
 jest.mock('./lead-finder-access', () => ({ hasLeadFinderAccess: (u: any) => access(u) }))
 const recorded: Record<string, boolean> = {}

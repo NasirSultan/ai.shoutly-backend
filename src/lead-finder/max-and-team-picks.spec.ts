@@ -7,6 +7,7 @@ const db: any = {
   leadPoolPost: { createMany: jest.fn() },
 }
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
+jest.mock('./apify-switch', () => ({ ...jest.requireActual('./apify-switch'), usesApify: async () => true }))
 jest.mock('./lead-classifier.service', () => ({ LeadClassifierService: class {} }))
 
 import { LeadFinderService, matchesTopic } from './lead-finder.service'

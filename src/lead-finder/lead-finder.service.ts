@@ -21,6 +21,7 @@ import { LEADS_PAGE_SIZE, dropdownCounts, leadsPage, leadsPageSkip } from './pag
 import { dateRanges, selectedDateFilter, selectedDateRange } from './date-filter'
 import { cleanSearch, searchWhere } from './search'
 import { DEMO_SEARCH_USED_MESSAGE, recordDemoSearch } from '../demo-accounts/demo'
+import { APIFY_OFF_WAIT_MAX_SECONDS, APIFY_OFF_WAIT_MIN_SECONDS, usesApify } from './apify-switch'
 
 type AuthUser = LeadFinderUser
 
@@ -58,6 +59,8 @@ export interface StepsResult {
   failed: LeadPlatform[]
   /** At least one platform was really fetched */
   fetched: boolean
+  /** An admin turned Apify off for this user: only saved posts were used */
+  apifyOff?: boolean
   /** The user has all the leads they can get today */
   full: boolean
 }
@@ -157,8 +160,12 @@ export class LeadFinderService {
         },
       })
       if (!result.fetched && !result.failed.length) {
-        // Everything came from saved posts: takes as long as a short real search.
-        const { cachedWaitMinSeconds: min, cachedWaitMaxSeconds: max } = leadFinderConfig()
+        // Everything came from saved posts: takes as long as a short real search
+        // (a full one when Apify is off for this user).
+        const { cachedWaitMinSeconds, cachedWaitMaxSeconds } = leadFinderConfig()
+        const [min, max] = result.apifyOff
+          ? [APIFY_OFF_WAIT_MIN_SECONDS, APIFY_OFF_WAIT_MAX_SECONDS]
+          : [cachedWaitMinSeconds, cachedWaitMaxSeconds]
         const readyAt = progress.startedAt + (min + Math.random() * Math.max(max - min, 0)) * 1000
         await sleep(Math.max(readyAt - Date.now(), 0))
       }
@@ -222,7 +229,9 @@ export class LeadFinderService {
       }
       await checkFull()
     }
-    if (result.full) {
+    // Apify off for this user (admin switch): saved posts only.
+    if (!result.full && !(await usesApify(user.id))) result.apifyOff = true
+    if (result.full || result.apifyOff) {
       await report(new Map(steps.flat().map((p) => [p, 'skipped'])), unreported, true)
       return result
     }
