@@ -6,6 +6,9 @@ import { EventEmitter2 } from '@nestjs/event-emitter'
 import { UserSignedUpEvent } from '../../events/user-signed-up.event'
 import { startTrialIfNew } from '../../subscription/trial'
 
+const ACCESS_TOKEN_SECONDS = 7 * 24 * 60 * 60
+const REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
+
 @Injectable()
 export class GoogleService {
   private client: OAuth2Client
@@ -59,12 +62,16 @@ export class GoogleService {
       console.error('Failed to start free trial:', err),
     )
 
-    const token = this.jwtService.sign({
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-    })
+    // Same session as email login: 7-day access token plus a 30-day refresh
+    // token (POST /auth/refresh-token). Before this, Google sessions ended
+    // after the 3-hour default.
+    const claims = { sub: user.id, email: user.email, role: user.role }
+    const token = this.jwtService.sign(claims, { expiresIn: ACCESS_TOKEN_SECONDS })
+    const refreshToken = this.jwtService.sign(claims, { expiresIn: REFRESH_TOKEN_SECONDS })
+    const updated = await this.prisma.user.update({ where: { id: user.id }, data: { refreshToken } })
 
-    return { user, token }
+    // Never send the password hash, OTP, refresh token or 2FA secret in `user`.
+    const { password: _p, otp: _o, refreshToken: _r, twoFactorSecret: _t, ...safeUser } = updated
+    return { user: safeUser, token, accessToken: token, refreshToken }
   }
 }
