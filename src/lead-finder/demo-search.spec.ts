@@ -24,6 +24,7 @@ const db: any = {
   leadTeamPick: { findMany: jest.fn(async () => []) },
 }
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
+jest.mock('./apify-switch', () => ({ ...jest.requireActual('./apify-switch'), usesApify: async () => true }))
 jest.mock('./lead-finder-access', () => ({ assertLeadFinderAccess: jest.fn(), hasLeadFinderAccess: async () => true }))
 
 import { LeadFinderAutoSearchService } from './lead-finder-auto-search.service'
