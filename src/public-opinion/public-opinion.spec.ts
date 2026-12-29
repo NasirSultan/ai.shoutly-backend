@@ -10,14 +10,14 @@ describe('public opinion core', () => {
   it('reads labels and drops broken ones', () => {
     const reply = JSON.stringify({
       results: [
-        { id: 'p1', relevant: true, view: 'negative', speaker: 'public', subject: 'Water', summary: 'Says water is short.' },
+        { id: 'p1', relevant: true, view: 'negative', speaker: 'public', subject: 'Water' },
         { id: 'p2', relevant: false },
-        { id: 'p3', relevant: true, view: 'angry', speaker: 'public', summary: 'x' },
+        { id: 'p3', relevant: true, view: 'angry', speaker: 'public' },
         { id: 'p9', relevant: false },
       ],
     })
     const labels = parseLabels(reply, 3)
-    expect(labels.get(0)).toEqual({ view: 'negative', speaker: 'public', subject: 'water', summary: 'Says water is short.' })
+    expect(labels.get(0)).toEqual({ view: 'negative', speaker: 'public', subject: 'water' })
     expect(labels.get(1)).toBe('not_relevant')
     expect(labels.has(2)).toBe(false)
     expect(labels.size).toBe(2)
@@ -106,11 +106,11 @@ describe('public opinion search API', () => {
         dataset: () => ({ listItems: async () => ({ items: [{ id: '1', text: 'The government failed on water', createdUtc: 1766966400, author: { userName: 'someone' } }] }) }),
       }
       const ai: any = {
-        chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({ results: [{ id: 'p1', relevant: true, view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.' }] }) } }] }) } },
+        chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({ results: [{ id: 'p1', relevant: true, view: 'negative', speaker: 'public', subject: 'water' }] }) } }] }) } },
       }
       await service.run('s1', { ...buildSearch({ topic: 'T', xQueries: ['q'] }) }, { apify, ai })
       const saved = db.publicOpinionPost.createMany.mock.calls[0][0].data
-      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.', postedAt: expect.any(Date), url: 'https://x.com/i/web/status/1', text: 'The government failed on water', context: null }])
+      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', postedAt: expect.any(Date), url: 'https://x.com/i/web/status/1', text: 'The government failed on water', context: null }])
       expect(db.publicOpinionSearch.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE', counts: expect.objectContaining({ found: 1, used: 1 }) }) }))
     })
 

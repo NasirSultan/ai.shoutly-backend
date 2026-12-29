@@ -124,7 +124,6 @@ export class PublicOpinionService {
             view: p.view,
             speaker: p.speaker,
             subject: p.subject.slice(0, 60),
-            summary: p.summary.slice(0, 500),
             postedAt: p.postedAt ? new Date(p.postedAt) : null,
             url: p.url ?? null,
             text: p.text ? p.text.slice(0, MAX_POST_TEXT) : null,

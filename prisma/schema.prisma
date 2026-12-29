@@ -1227,8 +1227,8 @@ model PublicOpinionPost {
   /// public, news, supporter or opponent
   speaker  String
   subject  String
-  /// One AI-written sentence, never a quote
-  summary  String
+  /// One AI-written sentence; only searches before the real text was shown have it
+  summary  String?
   postedAt DateTime?
   /// The original post, for a "View post" button (null for searches before links were kept)
   url      String?
