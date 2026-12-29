@@ -29,6 +29,9 @@ export const SEARCHES_PAGE_SIZE = 20
 /** A search still RUNNING after this long was stopped (server restart) */
 const STALE_MINUTES = 20
 const TOP_SUBJECTS = 10
+/** Longest real post text kept, and of the post it answers or quotes */
+const MAX_POST_TEXT = 3000
+const MAX_CONTEXT_TEXT = 500
 
 type ViewCounts = Record<(typeof VIEWS)[number], number>
 const emptyCounts = (): ViewCounts => ({ negative: 0, neutral: 0, positive: 0 })
@@ -103,7 +106,7 @@ export class PublicOpinionService {
       const labels = await labelPosts(ai, posts, search.topic, (m) => this.logger.warn(m))
       const labelled = posts.flatMap((p): LabelledPost[] => {
         const label = labels.get(p.id)
-        return label && label !== 'not_relevant' ? [{ platform: p.platform, postedAt: p.postedAt, url: p.url, ...label }] : []
+        return label && label !== 'not_relevant' ? [{ platform: p.platform, postedAt: p.postedAt, url: p.url, text: p.text, context: p.context, ...label }] : []
       })
       const counts = {
         found: found.length,
@@ -124,6 +127,8 @@ export class PublicOpinionService {
             summary: p.summary.slice(0, 500),
             postedAt: p.postedAt ? new Date(p.postedAt) : null,
             url: p.url ?? null,
+            text: p.text ? p.text.slice(0, MAX_POST_TEXT) : null,
+            context: p.context ? p.context.slice(0, MAX_CONTEXT_TEXT) : null,
           })),
         }),
         prisma.publicOpinionSearch.update({ where: { id }, data: { status: 'DONE', counts, finishedAt: new Date() } }),
@@ -192,7 +197,7 @@ export class PublicOpinionService {
         orderBy: [{ postedAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
         skip: (page - 1) * POSTS_PAGE_SIZE,
         take: POSTS_PAGE_SIZE,
-        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, postedAt: true, url: true },
+        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, text: true, context: true, postedAt: true, url: true },
       }),
     ])
     return { page, pageSize: POSTS_PAGE_SIZE, total, totalPages: Math.ceil(total / POSTS_PAGE_SIZE), items }

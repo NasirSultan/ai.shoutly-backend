@@ -110,7 +110,7 @@ describe('public opinion search API', () => {
       }
       await service.run('s1', { ...buildSearch({ topic: 'T', xQueries: ['q'] }) }, { apify, ai })
       const saved = db.publicOpinionPost.createMany.mock.calls[0][0].data
-      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.', postedAt: expect.any(Date), url: 'https://x.com/i/web/status/1' }])
+      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.', postedAt: expect.any(Date), url: 'https://x.com/i/web/status/1', text: 'The government failed on water', context: null }])
       expect(db.publicOpinionSearch.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE', counts: expect.objectContaining({ found: 1, used: 1 }) }) }))
     })
 

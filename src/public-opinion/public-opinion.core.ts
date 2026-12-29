@@ -3,8 +3,8 @@
  * labels each one by its view of that topic (negative, neutral, positive).
  * Used by the API (public-opinion.service.ts) and scripts/public-opinion-search.ts.
  *
- * Public posts only. Author names are never kept. The post link is kept only
- * so the platform can open the original post (a "View post" button).
+ * Public posts only. Author names are never kept. The post's own text and link
+ * are kept so the platform can show the real post and open it ("View post").
  */
 import { ApifyClient } from 'apify-client'
 import OpenAI from 'openai'
@@ -70,7 +70,7 @@ export interface Label {
 
 export type LabelResult = Label | 'not_relevant'
 
-export type LabelledPost = Label & Pick<FoundPost, 'platform' | 'postedAt'> & Partial<Pick<FoundPost, 'url'>>
+export type LabelledPost = Label & Pick<FoundPost, 'platform' | 'postedAt'> & Partial<Pick<FoundPost, 'url' | 'text' | 'context'>>
 
 const isoDate = (value: unknown): string | null => {
   const date = new Date(value as any)

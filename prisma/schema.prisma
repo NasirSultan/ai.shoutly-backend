@@ -1232,6 +1232,10 @@ model PublicOpinionPost {
   postedAt DateTime?
   /// The original post, for a "View post" button (null for searches before links were kept)
   url      String?
+  /// The real post text (null for searches before it was kept)
+  text     String?
+  /// The post it answers or quotes, to read short replies
+  context  String?
 
   search PublicOpinionSearch @relation(fields: [searchId], references: [id], onDelete: Cascade)
 
