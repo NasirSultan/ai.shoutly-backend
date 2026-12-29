@@ -1184,3 +1184,53 @@ model LeadFinderApiUsage {
   @@id([date, endpoint])
   @@map("lead_finder_api_usage")
 }
+
+/// Public opinion search (src/public-opinion): public X and Reddit posts about
+/// a topic, each labelled negative, neutral or positive by AI.
+enum PublicOpinionStatus {
+  RUNNING
+  DONE
+  FAILED
+}
+
+model PublicOpinionSearch {
+  id          String              @id @default(uuid())
+  topic       String
+  days        Int
+  xQueries    String[]            @default([])
+  redditTerms String[]            @default([])
+  status      PublicOpinionStatus @default(RUNNING)
+  /// found, duplicates, notRelevant, notLabelled, used, failedSearches
+  counts      Json?
+  error       String?
+  /// Admin who started it
+  createdById String?
+  createdAt   DateTime            @default(now())
+  finishedAt  DateTime?
+
+  posts PublicOpinionPost[]
+
+  @@index([createdAt])
+  @@map("public_opinion_searches")
+}
+
+/// One labelled post. No author name or link, on purpose.
+model PublicOpinionPost {
+  id       String    @id @default(uuid())
+  searchId String
+  /// X or REDDIT
+  platform String
+  /// negative, neutral or positive
+  view     String
+  /// public, news, supporter or opponent
+  speaker  String
+  subject  String
+  /// One AI-written sentence, never a quote
+  summary  String
+  postedAt DateTime?
+
+  search PublicOpinionSearch @relation(fields: [searchId], references: [id], onDelete: Cascade)
+
+  @@index([searchId, view])
+  @@map("public_opinion_posts")
+}
