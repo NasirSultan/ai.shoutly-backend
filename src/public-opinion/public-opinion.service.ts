@@ -103,7 +103,7 @@ export class PublicOpinionService {
       const labels = await labelPosts(ai, posts, search.topic, (m) => this.logger.warn(m))
       const labelled = posts.flatMap((p): LabelledPost[] => {
         const label = labels.get(p.id)
-        return label && label !== 'not_relevant' ? [{ platform: p.platform, postedAt: p.postedAt, ...label }] : []
+        return label && label !== 'not_relevant' ? [{ platform: p.platform, postedAt: p.postedAt, url: p.url, ...label }] : []
       })
       const counts = {
         found: found.length,
@@ -123,6 +123,7 @@ export class PublicOpinionService {
             subject: p.subject.slice(0, 60),
             summary: p.summary.slice(0, 500),
             postedAt: p.postedAt ? new Date(p.postedAt) : null,
+            url: p.url ?? null,
           })),
         }),
         prisma.publicOpinionSearch.update({ where: { id }, data: { status: 'DONE', counts, finishedAt: new Date() } }),
@@ -191,7 +192,7 @@ export class PublicOpinionService {
         orderBy: [{ postedAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
         skip: (page - 1) * POSTS_PAGE_SIZE,
         take: POSTS_PAGE_SIZE,
-        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, postedAt: true },
+        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, postedAt: true, url: true },
       }),
     ])
     return { page, pageSize: POSTS_PAGE_SIZE, total, totalPages: Math.ceil(total / POSTS_PAGE_SIZE), items }

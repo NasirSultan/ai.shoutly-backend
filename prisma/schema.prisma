@@ -1216,7 +1216,7 @@ model PublicOpinionSearch {
   @@map("public_opinion_searches")
 }
 
-/// One labelled post. No author name or link, on purpose.
+/// One labelled post. No author name, on purpose.
 model PublicOpinionPost {
   id       String    @id @default(uuid())
   searchId String
@@ -1230,6 +1230,8 @@ model PublicOpinionPost {
   /// One AI-written sentence, never a quote
   summary  String
   postedAt DateTime?
+  /// The original post, for a "View post" button (null for searches before links were kept)
+  url      String?
 
   search PublicOpinionSearch @relation(fields: [searchId], references: [id], onDelete: Cascade)
 

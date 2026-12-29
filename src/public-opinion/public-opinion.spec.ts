@@ -1,10 +1,10 @@
 const db: any = {}
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
 
-import { buildRuns, parseLabels, removeDuplicates } from './public-opinion.core'
+import { buildRuns, normalizeRedditItem, normalizeXItem, parseLabels, postLink, removeDuplicates } from './public-opinion.core'
 import { PublicOpinionService, buildSearch, summarize } from './public-opinion.service'
 
-const post = (id: string, text: string, context: string | null = null) => ({ id, platform: 'X' as const, text, context, postedAt: null })
+const post = (id: string, text: string, context: string | null = null) => ({ id, platform: 'X' as const, text, context, postedAt: null, url: null })
 
 describe('public opinion core', () => {
   it('reads labels and drops broken ones', () => {
@@ -26,6 +26,16 @@ describe('public opinion core', () => {
   it('keeps one copy of the same wording, but short replies under different posts', () => {
     const posts = [post('1', 'Great work https://a.b'), post('2', 'great   work'), post('3', 'Agreed', 'A'), post('4', 'Agreed', 'B')]
     expect(removeDuplicates(posts).map((p) => p.id)).toEqual(['1', '3', '4'])
+  })
+
+  it('keeps only X and Reddit links', () => {
+    expect(normalizeXItem({ id: '9', text: 'hi', url: 'https://x.com/i/web/status/9' })?.url).toBe('https://x.com/i/web/status/9')
+    expect(normalizeXItem({ id: '9', text: 'hi' })?.url).toBe('https://x.com/i/web/status/9')
+    expect(normalizeRedditItem({ id: 'a', dataType: 'post', title: 'T', postUrl: 'https://www.reddit.com/r/x/comments/a/t/' })?.url).toBe('https://www.reddit.com/r/x/comments/a/t/')
+    expect(normalizeRedditItem({ id: 'b', dataType: 'comment', body: 'c', url: 'https://www.reddit.com/r/x/comments/a/t/b/' })?.url).toBe('https://www.reddit.com/r/x/comments/a/t/b/')
+    expect(postLink('https://evil.com/x.com')).toBeNull()
+    expect(postLink('http://x.com/a')).toBeNull()
+    expect(postLink('javascript:alert(1)')).toBeNull()
   })
 
   it('builds one X run per query and one Reddit run, from the right date', () => {
@@ -100,7 +110,7 @@ describe('public opinion search API', () => {
       }
       await service.run('s1', { ...buildSearch({ topic: 'T', xQueries: ['q'] }) }, { apify, ai })
       const saved = db.publicOpinionPost.createMany.mock.calls[0][0].data
-      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.', postedAt: expect.any(Date) }])
+      expect(saved).toEqual([{ searchId: 's1', platform: 'X', view: 'negative', speaker: 'public', subject: 'water', summary: 'Criticises water supply.', postedAt: expect.any(Date), url: 'https://x.com/i/web/status/1' }])
       expect(db.publicOpinionSearch.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE', counts: expect.objectContaining({ found: 1, used: 1 }) }) }))
     })
 
