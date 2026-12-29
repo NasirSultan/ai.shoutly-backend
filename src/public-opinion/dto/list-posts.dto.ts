@@ -1,6 +1,6 @@
 import { Type } from 'class-transformer'
 import { IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator'
-import { SPEAKERS, VIEWS } from '../public-opinion.core'
+import { PLATFORMS, SPEAKERS, VIEWS } from '../public-opinion.core'
 
 export class ListPostsDto {
   @IsOptional()
@@ -17,8 +17,8 @@ export class ListPostsDto {
   subject?: string
 
   @IsOptional()
-  @IsIn(['X', 'REDDIT'])
-  platform?: 'X' | 'REDDIT'
+  @IsIn(PLATFORMS)
+  platform?: (typeof PLATFORMS)[number]
 
   @IsOptional()
   @Type(() => Number)

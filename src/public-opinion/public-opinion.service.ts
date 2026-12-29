@@ -12,14 +12,13 @@ import OpenAI from 'openai'
 import { prisma } from '../lib/prisma'
 import {
   DEFAULT_SEARCH,
-  FoundPost,
   LabelledPost,
   OpinionSearch,
   VIEWS,
   buildRuns,
+  findPosts,
   labelPosts,
   removeDuplicates,
-  runActor,
 } from './public-opinion.core'
 import { ListPostsDto } from './dto/list-posts.dto'
 import { StartSearchDto } from './dto/start-search.dto'
@@ -38,14 +37,21 @@ const emptyCounts = (): ViewCounts => ({ negative: 0, neutral: 0, positive: 0 })
 
 /** The search to run: the default one, or the topic and queries given. */
 export function buildSearch(dto: StartSearchDto): OpinionSearch {
-  if (!dto.topic) {
-    if (dto.xQueries?.length || dto.redditTerms?.length) throw new BadRequestException('Give a topic with your own queries.')
-    return { ...DEFAULT_SEARCH, days: dto.days ?? DEFAULT_SEARCH.days }
+  const clean = (list?: string[]) => (list ?? []).map((q) => q.trim()).filter(Boolean)
+  const queries = {
+    xQueries: clean(dto.xQueries),
+    redditTerms: clean(dto.redditTerms),
+    facebookTerms: clean(dto.facebookTerms),
+    linkedinTerms: clean(dto.linkedinTerms),
   }
-  const xQueries = (dto.xQueries ?? []).map((q) => q.trim()).filter(Boolean)
-  const redditTerms = (dto.redditTerms ?? []).map((t) => t.trim()).filter(Boolean)
-  if (!xQueries.length && !redditTerms.length) throw new BadRequestException('A new topic needs X queries or Reddit terms.')
-  return { ...DEFAULT_SEARCH, topic: dto.topic.trim(), days: dto.days ?? DEFAULT_SEARCH.days, xQueries, redditTerms }
+  const hasQueries = Object.values(queries).some((list) => list.length)
+  const days = dto.days ?? DEFAULT_SEARCH.days
+  if (!dto.topic) {
+    if (hasQueries) throw new BadRequestException('Give a topic with your own queries.')
+    return { ...DEFAULT_SEARCH, days }
+  }
+  if (!hasQueries) throw new BadRequestException('A new topic needs X queries, or Reddit, Facebook or LinkedIn terms.')
+  return { ...DEFAULT_SEARCH, topic: dto.topic.trim(), days, ...queries }
 }
 
 /** Totals, and by platform, speaker and subject, from grouped post counts. */
@@ -79,7 +85,15 @@ export class PublicOpinionService {
       throw new ConflictException('A search is already running. Please wait for it to finish.')
     }
     const row = await prisma.publicOpinionSearch.create({
-      data: { topic: search.topic, days: search.days, xQueries: search.xQueries, redditTerms: search.redditTerms, createdById: userId },
+      data: {
+        topic: search.topic,
+        days: search.days,
+        xQueries: search.xQueries,
+        redditTerms: search.redditTerms,
+        facebookTerms: search.facebookTerms,
+        linkedinTerms: search.linkedinTerms,
+        createdById: userId,
+      },
     })
     void this.run(row.id, search, clients)
     return this.toItem(row, emptyCounts())
@@ -88,19 +102,12 @@ export class PublicOpinionService {
   /** Searches, labels and saves. Never throws: a failure is saved on the search. */
   async run(id: string, search: OpinionSearch, { apify, ai }: { apify: ApifyClient; ai: OpenAI }) {
     try {
-      const runs = buildRuns(search).filter((r) => (r.actor.includes('twitter') ? search.xQueries.length : search.redditTerms.length))
-      const found: FoundPost[] = []
-      let failedSearches = 0
-      for (const run of runs) {
-        try {
-          const items = await runActor(apify, run.actor, run.input, run.limit, run.maxUsd, (m) => this.logger.log(m))
-          found.push(...items.map(run.normalize).filter((p): p is FoundPost => p !== null))
-        } catch (err) {
-          failedSearches++
-          this.logger.warn(`${run.actor} failed: ${(err as Error).message}`)
-        }
-      }
-      if (failedSearches === runs.length) throw new Error('Every search failed')
+      const { found, failedSearches } = await findPosts(
+        apify,
+        buildRuns(search),
+        (m) => this.logger.log(m),
+        (m) => this.logger.warn(m),
+      )
 
       const posts = removeDuplicates(found)
       const labels = await labelPosts(ai, posts, search.topic, (m) => this.logger.warn(m))
@@ -179,7 +186,8 @@ export class PublicOpinionService {
     return this.withSummary(await this.find(id))
   }
 
-  async posts(id: string, query: ListPostsDto) {
+  /** `reply` is the asking user's own saved reply: searches are shared, replies are not. */
+  async posts(id: string, query: ListPostsDto, userId: string) {
     await this.find(id)
     const page = query.page ?? 1
     const where: Prisma.PublicOpinionPostWhereInput = {
@@ -189,16 +197,17 @@ export class PublicOpinionService {
       ...(query.platform && { platform: query.platform }),
       ...(query.subject && { subject: query.subject.trim().toLowerCase() }),
     }
-    const [total, items] = await Promise.all([
+    const [total, rows] = await Promise.all([
       prisma.publicOpinionPost.count({ where }),
       prisma.publicOpinionPost.findMany({
         where,
         orderBy: [{ postedAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
         skip: (page - 1) * POSTS_PAGE_SIZE,
         take: POSTS_PAGE_SIZE,
-        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, text: true, context: true, postedAt: true, url: true },
+        select: { id: true, platform: true, view: true, speaker: true, subject: true, summary: true, text: true, context: true, postedAt: true, url: true, replies: { where: { userId }, select: { reply: true } } },
       }),
     ])
+    const items = rows.map(({ replies, ...post }) => ({ ...post, reply: replies[0]?.reply ?? null }))
     return { page, pageSize: POSTS_PAGE_SIZE, total, totalPages: Math.ceil(total / POSTS_PAGE_SIZE), items }
   }
 
@@ -232,6 +241,8 @@ export class PublicOpinionService {
       days: row.days,
       xQueries: row.xQueries,
       redditTerms: row.redditTerms,
+      facebookTerms: row.facebookTerms,
+      linkedinTerms: row.linkedinTerms,
       status: row.status,
       error: row.error,
       counts: row.counts,

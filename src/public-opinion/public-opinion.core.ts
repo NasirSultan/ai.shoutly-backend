@@ -1,6 +1,6 @@
 /**
- * Public opinion search: finds public X and Reddit posts about a topic and
- * labels each one by its view of that topic (negative, neutral, positive).
+ * Public opinion search: finds public X, Reddit, Facebook and LinkedIn posts
+ * about a topic and labels each one by its view of that topic (negative, neutral, positive).
  * Used by the API (public-opinion.service.ts) and scripts/public-opinion-search.ts.
  *
  * Public posts only. Author names are never kept. The post's own text and link
@@ -8,6 +8,8 @@
  */
 import { ApifyClient } from 'apify-client'
 import OpenAI from 'openai'
+import { FACEBOOK_ACTORS } from '../lead-finder/sources/facebook.source'
+import { LINKEDIN_ACTORS } from '../lead-finder/sources/linkedin.source'
 
 /** The search used when none is given (the first experiment's topic). */
 export const DEFAULT_SEARCH: OpinionSearch = {
@@ -22,6 +24,11 @@ export const DEFAULT_SEARCH: OpinionSearch = {
   redditTerms: ['Karnataka Congress', 'Siddaramaiah', 'DK Shivakumar'],
   // Posts and comments are counted separately, per term.
   redditPerTerm: 8,
+  facebookTerms: ['Karnataka Congress', 'Siddaramaiah', 'DK Shivakumar'],
+  facebookPerTerm: 10,
+  linkedinTerms: ['Karnataka Congress', 'Siddaramaiah', 'DK Shivakumar'],
+  // 10 is the fewest the first LinkedIn actor returns.
+  linkedinPerTerm: 10,
 }
 
 const X_ACTOR = 'getanyapi/twitter-search-scraper'
@@ -29,12 +36,30 @@ const REDDIT_ACTOR = 'harshmaur/reddit-scraper'
 // Apify stops a run when it reaches this much.
 const MAX_USD_PER_X_RUN = 0.02
 const MAX_USD_PER_REDDIT_RUN = 0.15
+const MAX_USD_PER_FACEBOOK_RUN = 0.06
+const MAX_USD_PER_LINKEDIN_RUN = 0.08
 const RUN_TIMEOUT_SECS = 180
+// Facebook needs one run per term, so each gets less time.
+const FACEBOOK_TIMEOUT_SECS = 90
+// Lead Finder's inputs always ask for the newest posts or the last week; these set this search's own period.
+const FACEBOOK_SINCE: Record<string, (since: string) => Item> = {
+  'scraper_one/facebook-posts-search': (since) => ({ startDate: since }),
+  'scrapeforge/facebook-search-posts': (since) => ({ start_date: since }),
+}
+const LINKEDIN_PERIOD: Record<string, (week: boolean) => Item> = {
+  'datadoping/linkedin-posts-search-scraper': (week) => ({ date_filter: week ? 'past-week' : 'past-month' }),
+  'harvestapi/linkedin-post-search': (week) => ({ postedLimit: week ? 'week' : 'month' }),
+}
+/** An empty result with one of these messages means "limit reached", not "no posts". */
+const QUOTA_MESSAGE = /rate limit|upgrade your (apify )?plan|free tier|limit reached/i
 
 const CHAT_MODEL = 'deepseek-chat'
 const BATCH_SIZE = 8
 const ATTEMPTS_PER_BATCH = 2
 const MAX_TEXT_CHARS = 1500
+
+export const PLATFORMS = ['X', 'REDDIT', 'FACEBOOK', 'LINKEDIN'] as const
+export type Platform = (typeof PLATFORMS)[number]
 
 export const VIEWS = ['negative', 'neutral', 'positive'] as const
 export const SPEAKERS = ['public', 'news', 'supporter', 'opponent'] as const
@@ -48,16 +73,20 @@ export interface OpinionSearch {
   xPostsPerQuery: number
   redditTerms: string[]
   redditPerTerm: number
+  facebookTerms: string[]
+  facebookPerTerm: number
+  linkedinTerms: string[]
+  linkedinPerTerm: number
 }
 
 export interface FoundPost {
   id: string
-  platform: 'X' | 'REDDIT'
+  platform: Platform
   text: string
   /** The post being answered or quoted. Helps to read short replies. */
   context: string | null
   postedAt: string | null
-  /** The original post on X or Reddit (https only, those sites only) */
+  /** The original post (https only, the four platforms' sites only) */
   url: string | null
 }
 
@@ -76,11 +105,11 @@ const isoDate = (value: unknown): string | null => {
   return value && !Number.isNaN(date.getTime()) ? date.toISOString() : null
 }
 
-/** A link to the post, only on X or Reddit, so the page never sends people elsewhere. */
+/** A link to the post, only on the four platforms, so the page never sends people elsewhere. */
 export function postLink(value: unknown): string | null {
   try {
     const url = new URL(String(value ?? ''))
-    const ok = url.protocol === 'https:' && /^(www\.|old\.)?(x\.com|twitter\.com|reddit\.com)$/.test(url.hostname)
+    const ok = url.protocol === 'https:' && /^(?:(?:www\.|old\.)?(?:x|twitter|reddit)\.com|(?:www\.|m\.|web\.)?facebook\.com|(?:www\.|[a-z]{2}\.)?linkedin\.com)$/.test(url.hostname)
     return ok ? url.toString().slice(0, 500) : null
   } catch {
     return null
@@ -114,6 +143,16 @@ export function normalizeRedditItem(item: Item): FoundPost | null {
     url: postLink(isComment ? item.url : item.postUrl ?? item.url),
   }
 }
+
+/** Reuses a Lead Finder actor's reader, keeping only the text, date and link: no author or photo. */
+const fromLeadFinder =
+  (platform: 'FACEBOOK' | 'LINKEDIN', normalize: (typeof FACEBOOK_ACTORS)[number]['normalize']) =>
+  (item: Item): FoundPost | null => {
+    const post = normalize(item)
+    const text = post?.body.trim()
+    if (!post || !text) return null
+    return { id: `${platform.toLowerCase()}:${post.externalId}`, platform, text, context: null, postedAt: isoDate(post.postedAt), url: postLink(post.url) }
+  }
 
 /** One copy of each post: the same id, or the same wording apart from links, case and spacing. */
 export function removeDuplicates(posts: FoundPost[]): FoundPost[] {
@@ -173,46 +212,148 @@ export async function runActor(
   limit: number,
   maxTotalChargeUsd: number,
   log: (message: string) => void = console.log,
+  timeout = RUN_TIMEOUT_SECS,
 ): Promise<Item[]> {
-  const run = await apify.actor(actor).call(input, { timeout: RUN_TIMEOUT_SECS, maxTotalChargeUsd })
+  const run = await apify.actor(actor).call(input, { timeout, maxTotalChargeUsd })
   const { items } = await apify.dataset<Item>(run.defaultDatasetId).listItems({ limit })
   log(`${actor}: ${items.length} items (${run.status})`)
-  if (!items.length && run.status !== 'SUCCEEDED') throw new Error(run.statusMessage ?? run.status)
+  if (!items.length && (run.status !== 'SUCCEEDED' || QUOTA_MESSAGE.test(run.statusMessage ?? ''))) throw new Error(run.statusMessage ?? run.status)
   return items
 }
 
-/** The Apify runs for a search. */
-export function buildRuns(search: OpinionSearch, now = new Date()) {
+export interface ActorRun {
+  platform: Platform
+  actor: string
+  input: Item
+  limit: number
+  maxUsd: number
+  timeoutSecs?: number
+  normalize: (item: Item) => FoundPost | null
+  /** Drop posts older than this day (YYYY-MM-DD), for actors that only filter roughly */
+  since?: string
+  /** Tried when this run fails or finds nothing */
+  fallback?: ActorRun
+}
+
+/** The Apify runs for a search. A platform without queries has none. */
+export function buildRuns(search: OpinionSearch, now = new Date()): ActorRun[] {
   const since = new Date(now.getTime() - search.days * 86_400_000).toISOString().slice(0, 10)
+  const chain = (runs: ActorRun[]): ActorRun[] => {
+    const first = runs.reduceRight<ActorRun | undefined>((fallback, run) => ({ ...run, fallback }), undefined)
+    return first ? [first] : []
+  }
+  const linkedinCount = Math.max(search.linkedinPerTerm, 10)
   return [
-    ...search.xQueries.map((query) => ({
+    ...search.xQueries.map((query): ActorRun => ({
+      platform: 'X',
       actor: X_ACTOR,
-      input: { query: `${query} -filter:retweets since:${since}`, queryType: 'Latest', maxItems: search.xPostsPerQuery } as Item,
+      input: { query: `${query} -filter:retweets since:${since}`, queryType: 'Latest', maxItems: search.xPostsPerQuery },
       limit: search.xPostsPerQuery,
       maxUsd: MAX_USD_PER_X_RUN,
       normalize: normalizeXItem,
     })),
-    {
-      actor: REDDIT_ACTOR,
-      input: {
-        searchTerms: search.redditTerms,
-        searchPosts: true,
-        searchComments: true,
-        searchSort: 'new',
-        // The dates below do the exact cut; this only has to be wide enough.
-        searchTime: search.days <= 7 ? 'week' : search.days <= 30 ? 'month' : 'year',
-        postedAfter: since,
-        commentedAfter: since,
-        maxPostsCount: search.redditPerTerm,
-        maxCommentsCount: search.redditPerTerm,
-        crawlCommentsPerPost: false,
-        includeNSFW: false,
-      } as Item,
-      limit: search.redditTerms.length * search.redditPerTerm * 2,
-      maxUsd: MAX_USD_PER_REDDIT_RUN,
-      normalize: normalizeRedditItem,
-    },
+    ...(search.redditTerms.length
+      ? [
+          {
+            platform: 'REDDIT' as const,
+            actor: REDDIT_ACTOR,
+            input: {
+              searchTerms: search.redditTerms,
+              searchPosts: true,
+              searchComments: true,
+              searchSort: 'new',
+              // The dates below do the exact cut; this only has to be wide enough.
+              searchTime: search.days <= 7 ? 'week' : search.days <= 30 ? 'month' : 'year',
+              postedAfter: since,
+              commentedAfter: since,
+              maxPostsCount: search.redditPerTerm,
+              maxCommentsCount: search.redditPerTerm,
+              crawlCommentsPerPost: false,
+              includeNSFW: false,
+            },
+            limit: search.redditTerms.length * search.redditPerTerm * 2,
+            maxUsd: MAX_USD_PER_REDDIT_RUN,
+            normalize: normalizeRedditItem,
+          },
+        ]
+      : []),
+    // Facebook's actors take one term per run.
+    ...search.facebookTerms.flatMap((term) =>
+      chain(
+        FACEBOOK_ACTORS.map((a) => ({
+          platform: 'FACEBOOK',
+          actor: a.id,
+          input: { ...a.input(term, search.facebookPerTerm), ...FACEBOOK_SINCE[a.id]?.(since) },
+          limit: search.facebookPerTerm,
+          maxUsd: MAX_USD_PER_FACEBOOK_RUN,
+          timeoutSecs: FACEBOOK_TIMEOUT_SECS,
+          normalize: fromLeadFinder('FACEBOOK', a.normalize),
+          since,
+        })),
+      ),
+    ),
+    ...(search.linkedinTerms.length
+      ? chain(
+          LINKEDIN_ACTORS.map((a) => ({
+            platform: 'LINKEDIN',
+            actor: a.id,
+            input: { ...a.input(search.linkedinTerms, linkedinCount), ...LINKEDIN_PERIOD[a.id]?.(search.days <= 7) },
+            limit: search.linkedinTerms.length * linkedinCount,
+            maxUsd: MAX_USD_PER_LINKEDIN_RUN,
+            normalize: fromLeadFinder('LINKEDIN', a.normalize),
+            since,
+          })),
+        )
+      : []),
   ]
+}
+
+/** One search: its actor, then its fallbacks. Throws only when every actor failed. */
+async function runWithFallback(apify: ApifyClient, first: ActorRun, log: (m: string) => void, warn: (m: string) => void) {
+  const errors: string[] = []
+  let tried = 0
+  for (let run: ActorRun | undefined = first; run; run = run.fallback) {
+    tried++
+    const { normalize, since } = run
+    try {
+      const items = await runActor(apify, run.actor, run.input, run.limit, run.maxUsd, log, run.timeoutSecs)
+      const posts = items.map(normalize).filter((p): p is FoundPost => p !== null)
+      // Items we can't read mean the actor changed its output, not that there are no posts.
+      if (items.length && !posts.length && (run.platform === 'FACEBOOK' || run.platform === 'LINKEDIN')) throw new Error('no readable posts')
+      const recent = posts.filter((p) => !since || !p.postedAt || p.postedAt.slice(0, 10) >= since)
+      if (recent.length) return recent
+    } catch (err: any) {
+      errors.push(`${run.actor}: ${err?.message ?? err}`)
+      warn(`${run.actor} failed: ${err?.message ?? err}`)
+    }
+  }
+  if (errors.length === tried) throw new Error(errors.join(' | '))
+  return []
+}
+
+/** Runs every search: the platforms at the same time, the runs of one platform one by one. */
+export async function findPosts(
+  apify: ApifyClient,
+  runs: ActorRun[],
+  log: (message: string) => void = console.log,
+  warn: (message: string) => void = console.warn,
+): Promise<{ found: FoundPost[]; failedSearches: number }> {
+  let failedSearches = 0
+  const perPlatform = await Promise.all(
+    PLATFORMS.map(async (platform) => {
+      const found: FoundPost[] = []
+      for (const run of runs.filter((r) => r.platform === platform)) {
+        try {
+          found.push(...(await runWithFallback(apify, run, log, warn)))
+        } catch {
+          failedSearches++ // already logged, per actor
+        }
+      }
+      return found
+    }),
+  )
+  if (failedSearches === runs.length) throw new Error('Every search failed')
+  return { found: perPlatform.flat(), failedSearches }
 }
 
 /** Labels the posts. Those without a usable answer after every attempt are missing from the result. */

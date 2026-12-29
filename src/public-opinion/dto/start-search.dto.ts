@@ -1,7 +1,7 @@
 import { Type } from 'class-transformer'
 import { ArrayMaxSize, IsArray, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator'
 
-/** Empty body = the default search (DEFAULT_SEARCH). A new topic needs its own X queries or Reddit terms. */
+/** Empty body = the default search (DEFAULT_SEARCH). A new topic needs its own queries or terms for at least one platform. */
 export class StartSearchDto {
   /** What the posts are about, for the AI, e.g. "the BJP in Gujarat and its leaders" */
   @IsOptional()
@@ -33,4 +33,20 @@ export class StartSearchDto {
   @IsString({ each: true })
   @MaxLength(100, { each: true })
   redditTerms?: string[]
+
+  /** Facebook search terms, one Apify run each */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(3)
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  facebookTerms?: string[]
+
+  /** LinkedIn search terms, all in one Apify run */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(3)
+  @IsString({ each: true })
+  @MaxLength(100, { each: true })
+  linkedinTerms?: string[]
 }

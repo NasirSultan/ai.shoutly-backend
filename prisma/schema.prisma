@@ -1187,7 +1187,7 @@ model LeadFinderApiUsage {
   @@map("lead_finder_api_usage")
 }
 
-/// Public opinion search (src/public-opinion): public X and Reddit posts about
+/// Public opinion search (src/public-opinion): public X, Reddit, Facebook and LinkedIn posts about
 /// a topic, each labelled negative, neutral or positive by AI.
 enum PublicOpinionStatus {
   RUNNING
@@ -1201,6 +1201,8 @@ model PublicOpinionSearch {
   days        Int
   xQueries    String[]            @default([])
   redditTerms String[]            @default([])
+  facebookTerms String[]          @default([])
+  linkedinTerms String[]          @default([])
   status      PublicOpinionStatus @default(RUNNING)
   /// found, duplicates, notRelevant, notLabelled, used, failedSearches
   counts      Json?
@@ -1220,7 +1222,7 @@ model PublicOpinionSearch {
 model PublicOpinionPost {
   id       String    @id @default(uuid())
   searchId String
-  /// X or REDDIT
+  /// X, REDDIT, FACEBOOK or LINKEDIN
   platform String
   /// negative, neutral or positive
   view     String
@@ -1237,8 +1239,25 @@ model PublicOpinionPost {
   /// The post it answers or quotes, to read short replies
   context  String?
 
+  replies PublicOpinionReply[]
   search PublicOpinionSearch @relation(fields: [searchId], references: [id], onDelete: Cascade)
 
   @@index([searchId, view])
   @@map("public_opinion_posts")
+}
+
+/// AI-drafted reply to a post, one per user. The user edits and posts it by hand.
+model PublicOpinionReply {
+  postId      String
+  userId      String
+  reply       String
+  /// How many times it was written, for the daily limit
+  generations Int      @default(1)
+  generatedAt DateTime @default(now())
+
+  post PublicOpinionPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+  @@index([userId, generatedAt])
+  @@map("public_opinion_replies")
 }

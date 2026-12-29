@@ -3,15 +3,20 @@ import { AuthGuard } from '../common/guards/auth.guard'
 import { RolesGuard } from '../common/guards/roles.guard'
 import { ListPostsDto, PageDto } from './dto/list-posts.dto'
 import { StartSearchDto } from './dto/start-search.dto'
+import { GenerateReplyDto } from '../lead-finder/dto/generate-reply.dto'
+import { PublicOpinionReplyService } from './public-opinion-reply.service'
 import { PublicOpinionService } from './public-opinion.service'
 
-// What people say in public (X, Reddit) about a topic, labelled negative,
+// What people say in public (X, Reddit, Facebook, LinkedIn) about a topic, labelled negative,
 // neutral or positive. Only political users (POLITICAL_USER) and admins; only
 // admins delete a search. Each search costs Apify and DeepSeek credit.
 @Controller('public-opinion')
 @UseGuards(AuthGuard, new RolesGuard(['SUPERADMIN', 'POLITICAL_USER']))
 export class PublicOpinionController {
-  constructor(private readonly publicOpinion: PublicOpinionService) {}
+  constructor(
+    private readonly publicOpinion: PublicOpinionService,
+    private readonly replies: PublicOpinionReplyService,
+  ) {}
 
   // Starts a search in the background; poll GET searches/:id until status is DONE or FAILED.
   @Post('searches')
@@ -36,8 +41,15 @@ export class PublicOpinionController {
   }
 
   @Get('searches/:id/posts')
-  posts(@Param('id', ParseUUIDPipe) id: string, @Query(new ValidationPipe({ whitelist: true, transform: true })) query: ListPostsDto) {
-    return this.publicOpinion.posts(id, query)
+  posts(@Req() req, @Param('id', ParseUUIDPipe) id: string, @Query(new ValidationPipe({ whitelist: true, transform: true })) query: ListPostsDto) {
+    return this.publicOpinion.posts(id, query, req.user.id)
+  }
+
+  // AI draft the user edits and posts by hand. Saved per user: asking again
+  // returns the saved one unless `regenerate` is true.
+  @Post('posts/:postId/reply')
+  reply(@Req() req, @Param('postId', ParseUUIDPipe) postId: string, @Body(new ValidationPipe({ whitelist: true })) dto: GenerateReplyDto) {
+    return this.replies.getOrCreate(req.user.id, postId, dto.regenerate ?? false)
   }
 
   @Delete('searches/:id')
