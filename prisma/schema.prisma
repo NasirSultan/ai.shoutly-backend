@@ -117,6 +117,8 @@ enum UserRole {
   CONTENTADMIN
   TECHNICIANADMIN
   FINANCEADMIN
+  /// Sees only the public opinion module (src/public-opinion)
+  POLITICAL_USER
 }
 
 enum Platform {

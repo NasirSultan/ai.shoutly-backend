@@ -1,7 +1,8 @@
-import { Injectable, CanActivate, ExecutionContext, UnauthorizedException } from '@nestjs/common'
+import { Injectable, CanActivate, ExecutionContext, ForbiddenException, UnauthorizedException } from '@nestjs/common'
 import { JwtService } from '@nestjs/jwt'
 import { prisma } from '../../lib/prisma'
 import { isDemoExpired } from '../../demo-accounts/demo'
+import { POLITICAL_USER, politicalUserMayOpen } from '../political-user'
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -22,21 +23,27 @@ export class AuthGuard implements CanActivate {
       }
       const user = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { isActive: true, isDemo: true, demoExpiresAt: true },
+        select: { isActive: true, isDemo: true, demoExpiresAt: true, role: true },
       })
       if (!user?.isActive) throw new UnauthorizedException('Account is inactive')
       if (isDemoExpired(user)) throw new UnauthorizedException('Demo account expired')
-      // dynamically add user to request
+      // dynamically add user to request. Becoming (or stopping being) a
+      // political user counts at once, not from the next login.
+      const political = user.role === POLITICAL_USER || payload.role === POLITICAL_USER
       request.user = {
         id: payload.sub,
         email: payload.email,
-        role: payload.role,
+        role: political ? user.role : payload.role,
         // Only set for demo accounts (src/demo-accounts)
         ...(user.isDemo ? { isDemo: true, demoExpiresAt: user.demoExpiresAt } : {}),
       }
-      return true
     } catch (err) {
       throw new UnauthorizedException('Invalid token')
     }
+    // Outside the try: a 403, not "Invalid token".
+    if (request.user.role === POLITICAL_USER && !politicalUserMayOpen(request.method, request.originalUrl ?? request.url)) {
+      throw new ForbiddenException('Your account can only use Public Opinion.')
+    }
+    return true
   }
 }

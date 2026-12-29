@@ -6,16 +6,15 @@ import { StartSearchDto } from './dto/start-search.dto'
 import { PublicOpinionService } from './public-opinion.service'
 
 // What people say in public (X, Reddit) about a topic, labelled negative,
-// neutral or positive. Any signed-in user can read; only admins start or
-// delete a search (each one costs Apify and DeepSeek credit).
+// neutral or positive. Only political users (POLITICAL_USER) and admins; only
+// admins delete a search. Each search costs Apify and DeepSeek credit.
 @Controller('public-opinion')
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, new RolesGuard(['SUPERADMIN', 'POLITICAL_USER']))
 export class PublicOpinionController {
   constructor(private readonly publicOpinion: PublicOpinionService) {}
 
   // Starts a search in the background; poll GET searches/:id until status is DONE or FAILED.
   @Post('searches')
-  @UseGuards(new RolesGuard(['SUPERADMIN']))
   start(@Req() req, @Body(new ValidationPipe({ whitelist: true, transform: true })) dto: StartSearchDto) {
     return this.publicOpinion.start(req.user.id, dto)
   }
