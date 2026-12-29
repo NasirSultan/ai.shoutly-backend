@@ -14,6 +14,6 @@ export class UpdateUserDto {
   emailNotification?: boolean;
   pushNotification?: boolean;
   weeklyNotification?: boolean;
-  role?: 'USER' | 'SUPERADMIN' | 'CONTENTADMIN' | 'TECHNICIANADMIN' | 'FINANCEADMIN';
+  role?: 'USER' | 'SUPERADMIN' | 'CONTENTADMIN' | 'TECHNICIANADMIN' | 'FINANCEADMIN' | 'POLITICAL_USER';
   isActive?: boolean;
 }

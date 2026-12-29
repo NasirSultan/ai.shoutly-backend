@@ -45,6 +45,7 @@ import { AdminAgentModule } from './admin-agent/admin-agent.module'
 import { SearchProfilesModule } from './search-profiles/search-profiles.module'
 import { LeadFinderModule } from './lead-finder/lead-finder.module'
 import { DemoAccountsModule } from './demo-accounts/demo-accounts.module'
+import { PublicOpinionModule } from './public-opinion/public-opinion.module'
 
 @Module({
   imports: [ConfigModule.forRoot({ isGlobal: true }), EventEmitterModule.forRoot(),LogoOverlayModule, FacebookModule, LinkedInModule, YoutubeModule, GoogleBusinessModule, XModule, TiktokModule, BlueskyModule, IndustriesModule, AuthModule,
@@ -82,6 +83,8 @@ import { DemoAccountsModule } from './demo-accounts/demo-accounts.module'
   SearchProfilesModule,
   LeadFinderModule,
   DemoAccountsModule,
+  // Public opinion: X and Reddit posts about a topic, labelled by AI
+  PublicOpinionModule,
 ],
   controllers: [AppController],
   providers: [
