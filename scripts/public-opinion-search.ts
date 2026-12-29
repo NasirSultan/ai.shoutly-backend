@@ -23,21 +23,25 @@ import { writeFileSync } from 'fs'
 import { ApifyClient } from 'apify-client'
 import OpenAI from 'openai'
 import {
+  ActorRun,
   DEFAULT_SEARCH,
-  FoundPost,
   LabelledPost,
   buildRuns,
   countViews,
+  findPosts,
   labelPosts,
   removeDuplicates,
-  runActor,
 } from '../src/public-opinion/public-opinion.core'
 
 async function main() {
   const args = process.argv.slice(2)
   const runs = buildRuns(DEFAULT_SEARCH)
   if (!args.includes('--run')) {
-    for (const { actor, input, maxUsd } of runs) console.log(actor, `(at most $${maxUsd})`, input)
+    for (const first of runs) {
+      for (let run: ActorRun | undefined = first; run; run = run.fallback) {
+        console.log(run === first ? '' : '  if that fails or finds nothing:', run.actor, `(at most $${run.maxUsd})`, run.input)
+      }
+    }
     console.log('\nNothing was run. Add --run to start these searches (uses Apify and DeepSeek credit).')
     return
   }
@@ -47,19 +51,7 @@ async function main() {
   if (!APIFY_TOKEN || !DEEPSEEK_API_KEY) throw new Error('APIFY_TOKEN and DEEPSEEK_API_KEY must be set')
 
   const apify = new ApifyClient({ token: APIFY_TOKEN })
-  const found: FoundPost[] = []
-  let failedRuns = 0
-  for (const run of runs) {
-    try {
-      const items = await runActor(apify, run.actor, run.input, run.limit, run.maxUsd)
-      found.push(...items.map(run.normalize).filter((p): p is FoundPost => p !== null))
-    } catch (err: any) {
-      failedRuns++
-      console.warn(`${run.actor} failed: ${err?.message ?? err}`)
-    }
-  }
-  if (failedRuns === runs.length) throw new Error('Every search failed')
-
+  const { found, failedSearches } = await findPosts(apify, runs)
   const posts = removeDuplicates(found)
   const ai = new OpenAI({ apiKey: DEEPSEEK_API_KEY, baseURL: 'https://api.deepseek.com' })
   const labels = await labelPosts(ai, posts, DEFAULT_SEARCH.topic)
@@ -73,7 +65,7 @@ async function main() {
     notRelevant: [...labels.values()].filter((l) => l === 'not_relevant').length,
     notLabelled: posts.length - labels.size,
     used: labelled.length,
-    failedSearches: failedRuns,
+    failedSearches,
   }
   console.log(counts)
   console.table(countViews(labelled))

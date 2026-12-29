@@ -83,7 +83,7 @@ import { PublicOpinionModule } from './public-opinion/public-opinion.module'
   SearchProfilesModule,
   LeadFinderModule,
   DemoAccountsModule,
-  // Public opinion: X and Reddit posts about a topic, labelled by AI
+  // Public opinion: X, Reddit, Facebook and LinkedIn posts about a topic, labelled by AI
   PublicOpinionModule,
 ],
   controllers: [AppController],

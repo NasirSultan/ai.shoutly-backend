@@ -1,7 +1,7 @@
 const db: any = {}
 jest.mock('../lib/prisma', () => ({ prisma: new Proxy({}, { get: (_t, k: string) => db[k] }) }))
 
-import { buildRuns, normalizeRedditItem, normalizeXItem, parseLabels, postLink, removeDuplicates } from './public-opinion.core'
+import { DEFAULT_SEARCH, buildRuns, findPosts, normalizeRedditItem, normalizeXItem, parseLabels, postLink, removeDuplicates } from './public-opinion.core'
 import { PublicOpinionService, buildSearch, summarize } from './public-opinion.service'
 
 const post = (id: string, text: string, context: string | null = null) => ({ id, platform: 'X' as const, text, context, postedAt: null, url: null })
@@ -36,13 +36,89 @@ describe('public opinion core', () => {
     expect(postLink('https://evil.com/x.com')).toBeNull()
     expect(postLink('http://x.com/a')).toBeNull()
     expect(postLink('javascript:alert(1)')).toBeNull()
+    expect(postLink('https://www.facebook.com/groups/1/posts/2')).toBe('https://www.facebook.com/groups/1/posts/2')
+    expect(postLink('https://in.linkedin.com/posts/a')).toBe('https://in.linkedin.com/posts/a')
+    expect(postLink('https://facebook.com.evil.com/a')).toBeNull()
   })
 
   it('builds one X run per query and one Reddit run, from the right date', () => {
-    const runs = buildRuns({ topic: 't', days: 7, xQueries: ['a', 'b'], xPostsPerQuery: 50, redditTerms: ['c'], redditPerTerm: 8 }, new Date('2026-12-29T00:00:00Z'))
+    const runs = buildRuns({ ...DEFAULT_SEARCH, xQueries: ['a', 'b'], redditTerms: ['c'], facebookTerms: [], linkedinTerms: [] }, new Date('2026-12-29T00:00:00Z'))
     expect(runs).toHaveLength(3)
     expect(runs[0].input.query).toBe('a -filter:retweets since:2026-12-22')
     expect(runs[2].input).toMatchObject({ searchTerms: ['c'], postedAfter: '2026-12-22' })
+  })
+
+  describe('Facebook and LinkedIn', () => {
+    const now = new Date('2026-12-29T00:00:00Z')
+    const none = { xQueries: [], redditTerms: [], facebookTerms: [], linkedinTerms: [] }
+    const quiet = () => undefined
+    const fbItem = { postId: '1', postText: 'Good roads now', url: 'https://www.facebook.com/1', author: { name: 'Someone' }, timestamp: Date.parse('2026-12-28T10:00:00Z') }
+    const liItem = { id: '9', content: 'Jobs are coming', linkedinUrl: 'https://linkedin.com/9', author: { name: 'Someone', info: 'CEO' }, postedAt: { timestamp: Date.parse('2026-12-28T10:00:00Z') } }
+    /** An Apify client that answers each actor with items, a status message, or an error */
+    const fakeApify = (answers: Record<string, { items?: any[]; statusMessage?: string } | Error>) => {
+      const calls: string[] = []
+      const client: any = {
+        actor: (id: string) => ({
+          call: async () => {
+            calls.push(id)
+            const a = answers[id]
+            if (a instanceof Error) throw a
+            return { status: 'SUCCEEDED', statusMessage: a?.statusMessage, defaultDatasetId: id }
+          },
+        }),
+        dataset: (id: string) => ({ listItems: async () => ({ items: (answers[id] as any)?.items ?? [] }) }),
+      }
+      return { client, calls }
+    }
+
+    it('one Facebook run per term, one LinkedIn run for all, each with a fallback and the right period', () => {
+      const search = { ...DEFAULT_SEARCH, ...none, facebookTerms: ['a', 'b'], linkedinTerms: ['c', 'd'] }
+      const runs = buildRuns(search, now)
+      expect(runs.map((r) => r.platform)).toEqual(['FACEBOOK', 'FACEBOOK', 'LINKEDIN'])
+      expect(runs[0].input).toMatchObject({ query: 'a', startDate: '2026-12-22' })
+      expect(runs[0].fallback!.input).toMatchObject({ query: 'a', start_date: '2026-12-22' })
+      expect(runs[2].input).toMatchObject({ keywords: ['c', 'd'], date_filter: 'past-week' })
+      const month = buildRuns({ ...search, days: 20 }, now)[2]
+      expect(month.input).toMatchObject({ date_filter: 'past-month' })
+      expect(month.fallback!.input).toMatchObject({ postedLimit: 'month' })
+    })
+
+    it('keeps the text and link, but no author', async () => {
+      const { client, calls } = fakeApify({ 'scraper_one/facebook-posts-search': { items: [fbItem] } })
+      const res = await findPosts(client, buildRuns({ ...DEFAULT_SEARCH, ...none, facebookTerms: ['a'] }, now), quiet, quiet)
+      expect(res).toEqual({ failedSearches: 0, found: [{ id: 'facebook:1', platform: 'FACEBOOK', text: 'Good roads now', context: null, postedAt: '2026-12-28T10:00:00.000Z', url: 'https://www.facebook.com/1' }] })
+      expect(calls).toHaveLength(1)
+    })
+
+    it('uses the second actor when the first is over its limit or its output changed', async () => {
+      const { client } = fakeApify({
+        'scraper_one/facebook-posts-search': { statusMessage: 'Rate limit exceeded' },
+        'scrapeforge/facebook-search-posts': { items: [{ post_id: '2', message: 'Bad roads', timestamp: Date.parse('2026-12-28T10:00:00Z') / 1000 }] },
+        'datadoping/linkedin-posts-search-scraper': { items: [{ changed: true }] },
+        'harvestapi/linkedin-post-search': { items: [liItem] },
+      })
+      const res = await findPosts(client, buildRuns({ ...DEFAULT_SEARCH, ...none, facebookTerms: ['a'], linkedinTerms: ['a'] }, now), quiet, quiet)
+      expect(res.found.map((p) => p.id)).toEqual(['facebook:2', 'linkedin:9'])
+      expect(res.failedSearches).toBe(0)
+    })
+
+    it('drops posts from before the period', async () => {
+      const { client } = fakeApify({ 'scraper_one/facebook-posts-search': { items: [fbItem, { ...fbItem, postId: '3', timestamp: Date.parse('2026-11-01T00:00:00Z') }] } })
+      const res = await findPosts(client, buildRuns({ ...DEFAULT_SEARCH, ...none, facebookTerms: ['a'] }, now), quiet, quiet)
+      expect(res.found.map((p) => p.id)).toEqual(['facebook:1'])
+    })
+
+    it('counts a platform as failed only when all its actors fail, and keeps the others', async () => {
+      const { client } = fakeApify({
+        'scraper_one/facebook-posts-search': new Error('down'),
+        'scrapeforge/facebook-search-posts': new Error('down'),
+        'datadoping/linkedin-posts-search-scraper': new Error('down'),
+        'harvestapi/linkedin-post-search': { items: [liItem] },
+      })
+      const res = await findPosts(client, buildRuns({ ...DEFAULT_SEARCH, ...none, facebookTerms: ['a'], linkedinTerms: ['a'] }, now), quiet, quiet)
+      expect(res.failedSearches).toBe(1)
+      expect(res.found.map((p) => p.platform)).toEqual(['LINKEDIN'])
+    })
   })
 })
 
@@ -51,7 +127,9 @@ describe('public opinion search API', () => {
     expect(buildSearch({}).topic).toContain('Karnataka')
     expect(buildSearch({ days: 3 }).days).toBe(3)
     expect(buildSearch({ topic: 'BJP in Gujarat', redditTerms: [' BJP Gujarat '] })).toMatchObject({ topic: 'BJP in Gujarat', xQueries: [], redditTerms: ['BJP Gujarat'] })
-    expect(() => buildSearch({ topic: 'BJP in Gujarat' })).toThrow('needs X queries or Reddit terms')
+    expect(() => buildSearch({ topic: 'BJP in Gujarat' })).toThrow('needs X queries, or Reddit, Facebook or LinkedIn terms')
+    expect(buildSearch({ topic: 'T', linkedinTerms: ['a'] })).toMatchObject({ linkedinTerms: ['a'], facebookTerms: [], xQueries: [] })
+    expect(() => buildSearch({ facebookTerms: ['a'] })).toThrow('Give a topic')
     expect(() => buildSearch({ xQueries: ['a'] })).toThrow('Give a topic')
   })
 
