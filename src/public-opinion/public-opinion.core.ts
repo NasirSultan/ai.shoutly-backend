@@ -3,8 +3,8 @@
  * labels each one by its view of that topic (negative, neutral, positive).
  * Used by the API (public-opinion.service.ts) and scripts/public-opinion-search.ts.
  *
- * Public posts only. Author names and post links are left out on purpose:
- * with them, the result would be a list of named people and their political views.
+ * Public posts only. Author names are never kept. The post link is kept only
+ * so the platform can open the original post (a "View post" button).
  */
 import { ApifyClient } from 'apify-client'
 import OpenAI from 'openai'
@@ -57,6 +57,8 @@ export interface FoundPost {
   /** The post being answered or quoted. Helps to read short replies. */
   context: string | null
   postedAt: string | null
+  /** The original post on X or Reddit (https only, those sites only) */
+  url: string | null
 }
 
 export interface Label {
@@ -68,11 +70,22 @@ export interface Label {
 
 export type LabelResult = Label | 'not_relevant'
 
-export type LabelledPost = Label & Pick<FoundPost, 'platform' | 'postedAt'>
+export type LabelledPost = Label & Pick<FoundPost, 'platform' | 'postedAt'> & Partial<Pick<FoundPost, 'url'>>
 
 const isoDate = (value: unknown): string | null => {
   const date = new Date(value as any)
   return value && !Number.isNaN(date.getTime()) ? date.toISOString() : null
+}
+
+/** A link to the post, only on X or Reddit, so the page never sends people elsewhere. */
+export function postLink(value: unknown): string | null {
+  try {
+    const url = new URL(String(value ?? ''))
+    const ok = url.protocol === 'https:' && /^(www\.|old\.)?(x\.com|twitter\.com|reddit\.com)$/.test(url.hostname)
+    return ok ? url.toString().slice(0, 500) : null
+  } catch {
+    return null
+  }
 }
 
 export function normalizeXItem(item: Item): FoundPost | null {
@@ -84,6 +97,7 @@ export function normalizeXItem(item: Item): FoundPost | null {
     text,
     context: item.quotedPost?.text || null,
     postedAt: item.createdUtc ? isoDate(Number(item.createdUtc) * 1000) : null,
+    url: postLink(item.url) ?? postLink(`https://x.com/i/web/status/${item.id}`),
   }
 }
 
@@ -98,6 +112,7 @@ export function normalizeRedditItem(item: Item): FoundPost | null {
     text,
     context: (isComment && item.postTitle) || null,
     postedAt: isoDate(isComment ? item.commentCreatedAt : item.createdAt),
+    url: postLink(isComment ? item.url : item.postUrl ?? item.url),
   }
 }
 
