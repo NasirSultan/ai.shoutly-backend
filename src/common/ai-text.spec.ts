@@ -1,4 +1,4 @@
-import { cutText, dropBrokenChars } from './ai-text'
+import { cleanTextFields, cutText, dropBrokenChars } from './ai-text'
 import { buildPostsBlock, escapePostText } from '../lead-finder/lead-classifier.service'
 
 const halfEmoji = '😀'.slice(0, 1) // the first half of a surrogate pair
@@ -20,5 +20,10 @@ describe('text sent to the AI', () => {
     const block = buildPostsBlock([{ platform: 'LINKEDIN', source: null, title: null, body } as any], 10)
     expect(block).toContain('xxxxxxxxx')
     expect(/[\uD800-\uDFFF]/.test(block.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))).toBe(false)
+  })
+
+  it('cleans every text field of a scraped post before it is saved', () => {
+    const post = { platform: 'LINKEDIN', body: `Yoga ${halfEmoji}class`, title: null, author: `Ann${halfEmoji}`, platformScore: 3, postedAt: null }
+    expect(cleanTextFields(post)).toEqual({ platform: 'LINKEDIN', body: 'Yoga class', title: null, author: 'Ann', platformScore: 3, postedAt: null })
   })
 })
