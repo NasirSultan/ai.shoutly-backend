@@ -7,7 +7,7 @@
  * are kept so the platform can show the real post and open it ("View post").
  */
 import { ApifyClient } from 'apify-client'
-import { cutText } from '../common/ai-text'
+import { cleanTextFields, cutText } from '../common/ai-text'
 import OpenAI from 'openai'
 import { FACEBOOK_ACTORS } from '../lead-finder/sources/facebook.source'
 import { LINKEDIN_ACTORS } from '../lead-finder/sources/linkedin.source'
@@ -158,7 +158,8 @@ const fromLeadFinder =
 /** One copy of each post: the same id, or the same wording apart from links, case and spacing. */
 export function removeDuplicates(posts: FoundPost[]): FoundPost[] {
   const seen = new Set<string>()
-  return posts.filter((post) => {
+  // Half emoji removed first: they make the AI and the database refuse the batch.
+  return posts.map(cleanTextFields).filter((post) => {
     const wording = post.text.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
     // A short comment ("Agreed") says something different under each post.
     const keys = [post.id, wording.length < 40 ? `${wording}|${post.context ?? ''}` : wording]

@@ -13,6 +13,7 @@ import { FacebookSource } from './sources/facebook.source'
 import { LinkedinSource } from './sources/linkedin.source'
 import { RedditSource } from './sources/reddit.source'
 import { XSource } from './sources/x.source'
+import { cleanTextFields } from '../common/ai-text'
 
 // The database is far away, so Prisma's default 5s limit is too short.
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 }
@@ -59,7 +60,8 @@ export class LeadFetchWorker implements OnModuleInit, OnModuleDestroy {
     const { queryKey, platform, keywords, subreddits, topicKeywords, lockToken } = job.data
     const local = { subreddits: job.data.localSubreddits ?? [], facebookQueries: job.data.localFacebookQueries ?? [], place: job.data.localPlace ?? null }
     try {
-      const fetched = dedupeById(await this.search(platform, keywords, subreddits, local))
+      // Half emoji in scraped text make the AI and the database refuse the whole batch.
+      const fetched = dedupeById(await this.search(platform, keywords, subreddits, local)).map(cleanTextFields)
       const topic = topicKeywords?.length ? topicKeywords : keywords
       return await this.store(queryKey, platform, topic, fetched)
     } finally {
