@@ -7,6 +7,7 @@
  * are kept so the platform can show the real post and open it ("View post").
  */
 import { ApifyClient } from 'apify-client'
+import { cutText } from '../common/ai-text'
 import OpenAI from 'openai'
 import { FACEBOOK_ACTORS } from '../lead-finder/sources/facebook.source'
 import { LINKEDIN_ACTORS } from '../lead-finder/sources/linkedin.source'
@@ -369,7 +370,7 @@ export async function labelPosts(
     for (let i = 0; i < waiting.length; i += BATCH_SIZE) {
       const batch = waiting.slice(i, i + BATCH_SIZE)
       const content = batch
-        .map((p, n) => `[p${n + 1}] ${p.context ? `(answering or quoting: ${p.context.slice(0, 300)})\n` : ''}${p.text.slice(0, MAX_TEXT_CHARS)}`)
+        .map((p, n) => `[p${n + 1}] ${p.context ? `(answering or quoting: ${cutText(p.context, 300)})\n` : ''}${cutText(p.text, MAX_TEXT_CHARS)}`)
         .join('\n\n---\n\n')
       try {
         const completion = await ai.chat.completions.create({

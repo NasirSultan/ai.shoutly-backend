@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import { cutText } from '../common/ai-text'
 import OpenAI from 'openai'
 import { LeadPlatform } from '@prisma/client'
 import { AiUsageLogService } from '../ai-usage/ai-usage-log.service'
@@ -86,7 +87,7 @@ export function buildReplyMessage(c: ReplyContext): string {
     sourceLine(c.platform, c.source),
     c.author ? `Posted by: ${c.author}` : null,
     c.title ? `Title: ${c.title}` : null,
-    c.body ? c.body.slice(0, MAX_POST_CHARS) : '(no text)',
+    c.body ? cutText(c.body, MAX_POST_CHARS) : '(no text)',
   ].filter(Boolean)
 
   return [

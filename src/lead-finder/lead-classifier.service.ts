@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common'
+import { cutText, dropBrokenChars } from '../common/ai-text'
 import { LeadPlatform } from '@prisma/client'
 import OpenAI from 'openai'
 import { z } from 'zod'
@@ -169,7 +170,8 @@ function placeOrNull(value: string | null): string | null {
 
 /** Stops a post from closing its own <post> tag and injecting text outside it. */
 export function escapePostText(text: string): string {
-  return text.replace(/</g, '‹').replace(/>/g, '›')
+  // Also drops half emoji, which make the AI API refuse the whole batch.
+  return dropBrokenChars(text).replace(/</g, '‹').replace(/>/g, '›')
 }
 
 /** Where a post is from, or what is known about its author, labelled so the AI reads it as that. */
@@ -194,7 +196,7 @@ export function buildPostsBlock(posts: (FetchedPost | ScorablePost)[], maxBody =
         sourceLine(p.platform, p.source),
         'author' in p && p.author ? `Posted by: ${p.author}` : null,
         p.title ? `Title: ${p.title}` : null,
-        p.body ? p.body.slice(0, maxBody) : '(no text)',
+        p.body ? cutText(p.body, maxBody) : '(no text)',
       ].filter(Boolean)
       return `<post id="p${i + 1}">\n${escapePostText(parts.join('\n'))}\n</post>`
     })
